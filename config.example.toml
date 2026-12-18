@@ -1,0 +1,42 @@
+# AgnesProxy configuration
+# Copy to config.toml (or set AGNES_PROXY_CONFIG=/path/to/config.toml)
+
+listen = "0.0.0.0:8090"
+
+# Token for the /admin web console and /admin/api/*. Change this.
+admin_token = "change-me-please"
+
+# Upstream Agnes API (no trailing slash)
+upstream = "https://api.agnes-ai.cn"
+
+# Max slot re-selection attempts on 402/429/401 before giving up
+max_retries = 3
+
+# Cooldown for 429 (rate limit), grows exponentially: base * 2^(consecutive-1), capped
+rate_limit_cooldown_secs = 30
+rate_limit_cooldown_max_secs = 600
+
+# Per-slot in-flight request cap (0 = unlimited)
+slot_max_inflight = 0
+
+# Request body size cap in bytes (base64 image/video inputs need room)
+max_body_bytes = 134217728
+
+# Max request rows kept in SQLite (oldest pruned on write)
+log_keep_rows = 20000
+
+# ---------------------------------------------------------------------------
+# Slots = upstream Agnes API keys. Quota is per *account*, so each key should
+# come from a distinct account. `name` is only for the UI.
+# ---------------------------------------------------------------------------
+[[slots]]
+name = "acct-a"
+key = "sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+
+[[slots]]
+name = "acct-b"
+key = "sk-yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+
+[[slots]]
+name = "acct-c"
+key = "sk-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"

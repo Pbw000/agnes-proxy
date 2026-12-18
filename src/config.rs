@@ -1,0 +1,123 @@
+//! Configuration loading: TOML file + environment overrides.
+
+use serde::Deserialize;
+use std::path::Path;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SlotCfg {
+    pub name: String,
+    pub key: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Config {
+    pub listen: String,
+    pub admin_token: String,
+    pub upstream: String,
+    #[serde(default = "d_max_retries")]
+    pub max_retries: usize,
+    #[serde(default = "d_cooldown")]
+    pub rate_limit_cooldown_secs: u64,
+    #[serde(default = "d_cooldown_max")]
+    pub rate_limit_cooldown_max_secs: u64,
+    #[serde(default)]
+    pub slot_max_inflight: usize,
+    #[serde(default = "d_max_body")]
+    pub max_body_bytes: usize,
+    #[serde(default = "d_log_keep")]
+    pub log_keep_rows: i64,
+    #[serde(default = "d_db")]
+    pub db_path: String,
+    #[serde(default)]
+    pub slots: Vec<SlotCfg>,
+}
+
+fn d_max_retries() -> usize {
+    3
+}
+fn d_cooldown() -> u64 {
+    30
+}
+fn d_cooldown_max() -> u64 {
+    600
+}
+fn d_max_body() -> usize {
+    128 * 1024 * 1024
+}
+fn d_log_keep() -> i64 {
+    20_000
+}
+fn d_db() -> String {
+    "agnes_proxy.db".into()
+}
+
+impl Config {
+    pub fn load() -> anyhow_like::Result<Self> {
+        let path = std::env::var("AGNES_PROXY_CONFIG").unwrap_or_else(|_| "config.toml".into());
+        let mut cfg: Config = if Path::new(&path).exists() {
+            let text =
+                std::fs::read_to_string(&path).map_err(|e| format!("read config {path}: {e}"))?;
+            toml::from_str(&text).map_err(|e| format!("parse config {path}: {e}"))?
+        } else {
+            eprintln!("[config] {path} not found, using defaults + env");
+            Config {
+                listen: "0.0.0.0:8090".into(),
+                admin_token: "change-me-please".into(),
+                upstream: "https://api.agnes-ai.cn".into(),
+                max_retries: d_max_retries(),
+                rate_limit_cooldown_secs: d_cooldown(),
+                rate_limit_cooldown_max_secs: d_cooldown_max(),
+                slot_max_inflight: 0,
+                max_body_bytes: d_max_body(),
+                log_keep_rows: d_log_keep(),
+                db_path: d_db(),
+                slots: Vec::new(),
+            }
+        };
+
+        if let Ok(v) = std::env::var("AGNES_PROXY_LISTEN") {
+            cfg.listen = v;
+        }
+        if let Ok(v) = std::env::var("AGNES_PROXY_ADMIN_TOKEN") {
+            cfg.admin_token = v;
+        }
+        if let Ok(v) = std::env::var("AGNES_PROXY_UPSTREAM") {
+            cfg.upstream = v;
+        }
+        if let Ok(v) = std::env::var("AGNES_PROXY_DB") {
+            cfg.db_path = v;
+        }
+        // AGNES_PROXY_SLOTS="sk-a,sk-b,sk-c" (env wins over file)
+        if let Ok(v) = std::env::var("AGNES_PROXY_SLOTS") {
+            let slots: Vec<SlotCfg> = v
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .enumerate()
+                .map(|(i, key)| SlotCfg {
+                    name: format!("env-{i}"),
+                    key: key.to_string(),
+                })
+                .collect();
+            if !slots.is_empty() {
+                cfg.slots = slots;
+            }
+        }
+
+        cfg.upstream = cfg.upstream.trim_end_matches('/').to_string();
+        if cfg.slots.is_empty() {
+            return Err(
+                "no upstream slots configured (config.toml [[slots]] or AGNES_PROXY_SLOTS)".into(),
+            );
+        }
+        if cfg.admin_token == "change-me-please" {
+            eprintln!("[config] WARNING: default admin_token in use, set a real one");
+        }
+        Ok(cfg)
+    }
+}
+
+/// Minimal error alias so we don't pull in anyhow just for config.
+pub mod anyhow_like {
+    pub type Result<T> = std::result::Result<T, String>;
+}

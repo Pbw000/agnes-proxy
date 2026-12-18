@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AgnesProxy 控制台</title>
+<link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+<header>
+  <h1>⚡ AgnesProxy</h1>
+  <div class="right">
+    <input id="token" type="password" placeholder="admin token" autocomplete="off">
+    <button id="save-token">连接</button>
+    <span id="conn" class="pill">未连接</span>
+  </div>
+</header>
+
+<main>
+  <section class="cards">
+    <div class="card"><label>运行时长</label><b id="uptime">-</b></div>
+    <div class="card"><label>槽位</label><b id="slotcount">-</b></div>
+    <div class="card"><label>本地 Key 用户</label><b id="usercount">-</b></div>
+    <div class="card"><label>上游</label><b id="upstream">-</b></div>
+  </section>
+
+  <section>
+    <h2>槽位 (Agnes API Keys)</h2>
+    <table id="slots">
+      <thead><tr>
+        <th>名称</th><th>Key</th><th>状态</th><th>冷却</th><th>连续429</th>
+        <th>成功</th><th>失败</th><th>探测命中</th><th>最后状态</th><th>最后错误</th><th></th>
+      </tr></thead>
+      <tbody></tbody>
+    </table>
+    <p class="hint">状态：healthy / cooling(429 指数退避) / exhausted(402 额度耗尽，需手动复位或充值) / invalid(401 Key 失效)。</p>
+  </section>
+
+  <section>
+    <h2>本地 Key 用户</h2>
+    <div class="row">
+      <input id="newuser" placeholder="用户名称，例如 team-a">
+      <button id="adduser">生成 Key</button>
+      <span id="newkey" class="keyout"></span>
+    </div>
+    <table id="users">
+      <thead><tr><th>ID</th><th>名称</th><th>Key 前缀</th><th>启用</th><th>创建时间</th><th>备注</th><th></th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>请求日志（最近 100 条，latency = 响应头 TTFB）</h2>
+    <table id="logs">
+      <thead><tr><th>时间</th><th>用户</th><th>路径</th><th>模型</th><th>槽位</th><th>探测</th><th>状态</th><th>ms</th><th>错误</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+</main>
+<script src="/assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,31 @@
+:root{
+  --bg:#0e1013; --panel:#16191e; --line:#242a33; --fg:#dfe4ec; --mut:#8b95a5;
+  --ok:#3ddc84; --warn:#f5b544; --err:#ff5f6d; --acc:#5aa9ff;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+header{display:flex;justify-content:space-between;align-items:center;padding:10px 18px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--bg);z-index:2}
+h1{font-size:15px;margin:0;letter-spacing:.5px}
+h2{font-size:13px;color:var(--mut);font-weight:600;margin:22px 0 8px;text-transform:uppercase;letter-spacing:.8px}
+main{padding:0 18px 60px;max-width:1500px}
+.right{display:flex;gap:8px;align-items:center}
+input,button{font:inherit;background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:5px;padding:5px 9px}
+button{cursor:pointer}
+button:hover{border-color:var(--acc)}
+.pill{padding:2px 9px;border-radius:999px;border:1px solid var(--line);color:var(--mut);font-size:12px}
+.pill.on{color:var(--ok);border-color:#1f4b33}
+.pill.off{color:var(--err);border-color:#4b1f27}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin-top:16px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:7px;padding:10px 12px}
+.card label{display:block;color:var(--mut);font-size:11px;text-transform:uppercase;letter-spacing:.6px}
+.card b{font-size:15px;font-weight:600}
+table{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--line);border-radius:7px;overflow:hidden}
+th,td{padding:6px 9px;text-align:left;border-bottom:1px solid var(--line);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:340px}
+th{color:var(--mut);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.5px;background:#12151a}
+tr:last-child td{border-bottom:none}
+tbody tr:hover{background:#1b1f26}
+.healthy{color:var(--ok)} .cooling{color:var(--warn)} .exhausted,.invalid{color:var(--err)}
+.row{display:flex;gap:8px;align-items:center;margin-bottom:8px}
+.keyout{color:var(--ok);user-select:all}
+.hint{color:var(--mut);font-size:12px;margin:6px 0 0}
+.err{color:var(--err)}

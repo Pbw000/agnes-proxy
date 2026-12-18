@@ -1,0 +1,17 @@
+listen = "127.0.0.1:8091"
+admin_token = "mock-admin"
+upstream = "http://127.0.0.1:18080"
+max_retries = 3
+rate_limit_cooldown_secs = 2
+rate_limit_cooldown_max_secs = 8
+db_path = "mock.db"
+
+[[slots]]
+name = "m402"
+key = "sk-402-account"
+[[slots]]
+name = "m429"
+key = "sk-429-account"
+[[slots]]
+name = "mok"
+key = "sk-402-account"
