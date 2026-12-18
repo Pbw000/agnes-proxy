@@ -82,15 +82,19 @@ $("#login-form").onsubmit = async (e) => {
         enterConsole(data.user);
         return;
       }
-      if (r.status === 401 && data.challenge) {
+      if (r.status === 401 && data.c) {
         if (!crypto.subtle) throw new Error("需要 HTTPS 或 localhost 才能计算工作量证明");
-        $("#l-msg").textContent = `失败次数过多，正在计算验证（难度 ${data.difficulty} bits）…`;
-        const nonce = await solvePow(data.challenge, data.difficulty);
-        body = { username, password, challenge: { id: data.challenge, nonce } };
+        $("#l-msg").textContent = `失败次数过多，正在计算验证（难度 ${data.d} bits）…`;
+        const nonce = await solvePow(data.c, data.d);
+        body = { username, password, challenge: { id: data.c, nonce } };
         continue;
       }
-      if (r.status === 429) throw new Error(data.retry_after ? `IP 已临时封禁，${data.retry_after}s 后重试` : data.error);
-      throw new Error(data.error || r.status);
+      if (r.status === 429) {
+        const ra = r.headers.get("retry-after");
+        throw new Error(ra ? `IP 已封禁，${ra}s 后重试` : "请求被拒绝");
+      }
+      if (r.status === 403) throw new Error("IP 已被封禁");
+      throw new Error("用户名或密码错误");
     }
     throw new Error("验证未通过");
   } catch (err) {

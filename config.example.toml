@@ -11,6 +11,12 @@ admin_token = "change-me-please"
 # Directory for master.key (AEAD key that encrypts the upstream slots).
 data_dir = "data"
 
+# Brute-force guard: failure windows of this length (8 of them = the history),
+# and one ban epoch. A ban lives 1-2 epochs (the flip blacklist keeps it for
+# one extra period), so 1800 means 30-60 minutes.
+guard_window_secs = 120
+guard_ban_secs = 1800
+
 # Upstream Agnes API (no trailing slash)
 upstream = "https://api.agnes-ai.cn"
 

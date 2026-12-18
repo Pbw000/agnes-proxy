@@ -11,7 +11,6 @@ use axum::response::{IntoResponse, Response};
 use llm_auth::jwt;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
-use std::time::Duration;
 
 pub const SESSION_COOKIE: &str = "agnes_session";
 pub const SESSION_TTL: usize = 8 * 3600;
@@ -113,27 +112,31 @@ pub fn client_ip(headers: &HeaderMap, addr: SocketAddr) -> String {
         .unwrap_or_else(|| addr.ip().to_string())
 }
 
-fn banned(retry_after: u64) -> Response {
-    let mut resp = Json(serde_json::json!({
-        "ok": false,
-        "error": "ip banned after repeated failures",
-        "retry_after": retry_after,
-    }))
-    .into_response();
-    *resp.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+/// Status code only — no explanation, nothing to fingerprint.
+fn bare(status: StatusCode, retry_after: Option<u64>) -> Response {
+    let mut resp = Response::new(axum::body::Body::empty());
+    *resp.status_mut() = status;
+    if let Some(secs) = retry_after {
+        if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
+            resp.headers_mut().insert("retry-after", v);
+        }
+    }
     resp
 }
 
+fn banned(retry_after: u64) -> Response {
+    bare(StatusCode::TOO_MANY_REQUESTS, Some(retry_after))
+}
+
+/// The challenge is the only thing the client cannot guess, so it is the only
+/// payload we return: two short fields, no prose.
 fn challenge_required(st: &AppState, ip: &str, difficulty: u8) -> Response {
     let ch = st.ipguard.issue_challenge(ip, difficulty);
-    let mut resp = Json(serde_json::json!({
-        "ok": false,
-        "error": "proof-of-work challenge required",
-        "challenge": ch.id,
-        "difficulty": ch.difficulty,
-    }))
-    .into_response();
+    let body = format!("{{\"c\":\"{}\",\"d\":{}}}", ch.id, ch.difficulty);
+    let mut resp = Response::new(axum::body::Body::from(body));
     *resp.status_mut() = StatusCode::UNAUTHORIZED;
+    resp.headers_mut()
+        .insert("content-type", HeaderValue::from_static("application/json"));
     resp
 }
 
@@ -189,8 +192,8 @@ pub async fn login(
         };
     }
 
-    // Slow the attacker down, then escalate by IP.
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    // Escalate by IP. No artificial delay: the Bloom ladder is what costs the
+    // attacker, and a fast response keeps this task from holding a slot.
     match st.ipguard.on_fail(&ip) {
         Verdict::Banned { retry_after } => {
             tracing::warn!(ip = %ip, "ip banned");
@@ -200,7 +203,7 @@ pub async fn login(
             tracing::warn!(ip = %ip, difficulty, "challenge escalated");
             challenge_required(&st, &ip, difficulty)
         }
-        Verdict::Ok => json(StatusCode::UNAUTHORIZED, "invalid username or password"),
+        Verdict::Ok => bare(StatusCode::UNAUTHORIZED, None),
     }
 }
 
@@ -214,18 +217,14 @@ pub async fn ip_gate(
     let admin = req.uri().path().starts_with("/admin");
     let ip = client_ip(req.headers(), addr.0);
     if let Some(wait) = st.ipguard.is_banned(&ip) {
-        let mut resp = Json(serde_json::json!({
-            "ok": false,
-            "error": if admin { "ip banned" } else { "access denied: ip banned" },
-            "retry_after": wait,
-        }))
-        .into_response();
-        *resp.status_mut() = if admin {
-            StatusCode::TOO_MANY_REQUESTS
-        } else {
-            StatusCode::FORBIDDEN
-        };
-        return resp;
+        return bare(
+            if admin {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::FORBIDDEN
+            },
+            Some(wait),
+        );
     }
     next.run(req).await
 }

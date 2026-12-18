@@ -30,6 +30,12 @@ pub struct Config {
     pub db_path: String,
     #[serde(default = "d_data_dir")]
     pub data_dir: String,
+    /// Length of one brute-force failure window (seconds).
+    #[serde(default = "d_guard_window")]
+    pub guard_window_secs: u64,
+    /// One ban epoch (seconds); bans last 1–2 epochs.
+    #[serde(default = "d_guard_ban")]
+    pub guard_ban_secs: u64,
     #[serde(default)]
     pub slots: Vec<SlotCfg>,
 }
@@ -55,6 +61,12 @@ fn d_db() -> String {
 fn d_data_dir() -> String {
     "data".into()
 }
+fn d_guard_window() -> u64 {
+    120
+}
+fn d_guard_ban() -> u64 {
+    1800
+}
 
 impl Config {
     pub fn load() -> anyhow_like::Result<Self> {
@@ -77,6 +89,8 @@ impl Config {
                 log_keep_rows: d_log_keep(),
                 db_path: d_db(),
                 data_dir: d_data_dir(),
+                guard_window_secs: d_guard_window(),
+                guard_ban_secs: d_guard_ban(),
                 slots: Vec::new(),
             }
         };
@@ -95,6 +109,16 @@ impl Config {
         }
         if let Ok(v) = std::env::var("AGNES_PROXY_DATA_DIR") {
             cfg.data_dir = v;
+        }
+        if let Ok(v) = std::env::var("AGNES_PROXY_GUARD_WINDOW") {
+            if let Ok(n) = v.parse() {
+                cfg.guard_window_secs = n;
+            }
+        }
+        if let Ok(v) = std::env::var("AGNES_PROXY_GUARD_BAN") {
+            if let Ok(n) = v.parse() {
+                cfg.guard_ban_secs = n;
+            }
         }
         // AGNES_PROXY_SLOTS="sk-a,sk-b,sk-c" (env wins over file)
         if let Ok(v) = std::env::var("AGNES_PROXY_SLOTS") {

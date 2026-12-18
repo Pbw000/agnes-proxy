@@ -32,6 +32,8 @@ async fn main() -> Result<(), String> {
         .init();
 
     let cfg = config::Config::load()?;
+    let guard_window = cfg.guard_window_secs;
+    let guard_ban = cfg.guard_ban_secs;
     let crypto = Arc::new(crypto::Crypto::load(&cfg.data_dir)?);
     let store = store::Store::open(&cfg.db_path, cfg.log_keep_rows)?;
 
@@ -59,7 +61,7 @@ async fn main() -> Result<(), String> {
             username: RwLock::new(String::new()),
             pw_tag: RwLock::new(String::new()),
         }),
-        ipguard: Arc::new(ipguard::IpGuard::new()),
+        ipguard: Arc::new(ipguard::IpGuard::new(guard_window, guard_ban)),
     };
 
     auth_web::ensure_admin(&st)?;
@@ -111,21 +113,23 @@ async fn main() -> Result<(), String> {
     ));
     let admin_routes = admin::public_router().merge(protected);
 
-    let app = Router::new()
-        // Upstream surface, pure pass-through.
+    // Every API surface sits behind the ban gate. Static console assets do not:
+    // a banned IP can still load the page, but cannot talk to any endpoint.
+    let api = Router::new()
         .route("/v1/{*path}", any(proxy::proxy))
         .route("/v1", any(proxy::proxy))
         .route("/agnesapi", any(proxy::proxy))
         .route("/agnesapi/{*path}", any(proxy::proxy))
-        // Console.
-        .route("/", get(admin::index))
-        .route("/assets/{file}", get(admin::assets))
         .nest("/admin/api", admin_routes)
-        // Banned IPs are rejected before they reach any handler.
         .layer(axum::middleware::from_fn_with_state(
             st.clone(),
             auth_web::ip_gate,
-        ))
+        ));
+
+    let app = Router::new()
+        .route("/", get(admin::index))
+        .route("/assets/{file}", get(admin::assets))
+        .merge(api)
         .with_state(st.clone());
 
     let listener = tokio::net::TcpListener::bind(&st.cfg.listen)
