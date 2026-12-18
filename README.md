@@ -94,7 +94,7 @@ for i in 0..N:  slot[(home+i) % N] 若 available → 选中，probe=i
 
 端到端验证脚本：
 
-- `cargo test`：43 个单元测试 + `tests/e2e_text.rs`（进程内 mock 上游，覆盖 chat 非流式/流式、Responses 创建/续写/读回/删除、租户隔离、SSE 顺序、视频钉位、403 额度耗尽切换、RPM 上限）。
+- `cargo test`：45 个单元测试 + `tests/e2e_text.rs`（进程内 mock 上游，覆盖 chat 非流式/流式、Responses 创建/续写/读回/删除、租户隔离、SSE 顺序、视频钉位、403 额度耗尽切换、RPM 上限）。
 - `python test_ipguard.py`：失败阶梯 → 12/16 bits PoW → 封禁 → 代理 403 / 管理端 429。
 
 ## 控制台

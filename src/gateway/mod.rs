@@ -239,7 +239,9 @@ fn classify(code: u16, body: &str) -> Class {
         403 => {
             // COLD PATH: only on upstream rejections; the marker scan is
             // bounded to the first 4 KiB.
-            let head = &body[..body.len().min(4096)];
+            // `str::get` keeps the slice on a UTF-8 boundary; quota markers
+            // are ASCII or CJK, so a mid-char cut would panic.
+            let head = body.get(..4096).unwrap_or(body);
             let low = head.to_ascii_lowercase();
             const QUOTA_MARKERS: [&str; 6] = [
                 "insufficient_user_quota",
@@ -312,4 +314,31 @@ fn log_request(
 /// First 200 chars of an upstream body, for logs and client errors.
 fn head(s: &str) -> String {
     s.trim().chars().take(200).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_and_auth_403_are_split() {
+        assert!(matches!(
+            classify(403, r#"{"code":"insufficient_user_quota"}"#),
+            Class::Quota
+        ));
+        assert!(matches!(classify(403, "用户额度不足"), Class::Quota));
+        assert!(matches!(
+            classify(403, r#"{"error":"invalid api key"}"#),
+            Class::Auth
+        ));
+        assert!(matches!(classify(429, ""), Class::RateLimit));
+        assert!(matches!(classify(402, ""), Class::Quota));
+    }
+
+    /// A body whose 4 KiB mark falls inside a CJK character must not panic.
+    #[test]
+    fn long_utf8_body_is_truncated_safely() {
+        let body = "汉".repeat(3000);
+        assert!(matches!(classify(403, &body), Class::Auth));
+    }
 }
