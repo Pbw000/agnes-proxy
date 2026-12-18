@@ -33,6 +33,15 @@ slot_max_inflight = 0
 # Request body size cap in bytes (base64 image/video inputs need room)
 max_body_bytes = 134217728
 
+# ---------------------------------------------------------------------------
+# Responses API (/v1/responses): conversation history is stored locally so a
+# `previous_response_id` chain is one cache hit instead of an upstream round
+# trip. Old rows are pruned by count and by age.
+# ---------------------------------------------------------------------------
+history_keep_rows = 20000     # max stored conversations (oldest pruned)
+history_ttl_secs = 604800     # max age in seconds (7d); 0 = keep by count only
+history_cache_size = 4096     # in-memory hot cache entries
+
 # Max request rows kept in SQLite (oldest pruned on write)
 log_keep_rows = 20000
 

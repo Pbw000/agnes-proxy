@@ -36,6 +36,15 @@ pub struct Config {
     /// One ban epoch (seconds); bans last 1–2 epochs.
     #[serde(default = "d_guard_ban")]
     pub guard_ban_secs: u64,
+    /// Max Responses-API conversations kept in SQLite (oldest pruned).
+    #[serde(default = "d_hist_keep")]
+    pub history_keep_rows: i64,
+    /// Max age (seconds) of a stored response; 0 = keep by count only.
+    #[serde(default = "d_hist_ttl")]
+    pub history_ttl_secs: i64,
+    /// In-memory LRU-ish cache size for `previous_response_id` lookups.
+    #[serde(default = "d_hist_cache")]
+    pub history_cache_size: usize,
     #[serde(default)]
     pub slots: Vec<SlotCfg>,
 }
@@ -67,6 +76,15 @@ fn d_guard_window() -> u64 {
 fn d_guard_ban() -> u64 {
     1800
 }
+fn d_hist_keep() -> i64 {
+    20_000
+}
+fn d_hist_ttl() -> i64 {
+    7 * 86_400
+}
+fn d_hist_cache() -> usize {
+    4096
+}
 
 impl Config {
     pub fn load() -> anyhow_like::Result<Self> {
@@ -91,6 +109,9 @@ impl Config {
                 data_dir: d_data_dir(),
                 guard_window_secs: d_guard_window(),
                 guard_ban_secs: d_guard_ban(),
+                history_keep_rows: d_hist_keep(),
+                history_ttl_secs: d_hist_ttl(),
+                history_cache_size: d_hist_cache(),
                 slots: Vec::new(),
             }
         };
@@ -113,6 +134,21 @@ impl Config {
         if let Ok(v) = std::env::var("AGNES_PROXY_GUARD_WINDOW") {
             if let Ok(n) = v.parse() {
                 cfg.guard_window_secs = n;
+            }
+        }
+        if let Ok(v) = std::env::var("AGNES_PROXY_HISTORY_KEEP") {
+            if let Ok(n) = v.parse() {
+                cfg.history_keep_rows = n;
+            }
+        }
+        if let Ok(v) = std::env::var("AGNES_PROXY_HISTORY_TTL") {
+            if let Ok(n) = v.parse() {
+                cfg.history_ttl_secs = n;
+            }
+        }
+        if let Ok(v) = std::env::var("AGNES_PROXY_HISTORY_CACHE") {
+            if let Ok(n) = v.parse() {
+                cfg.history_cache_size = n;
             }
         }
         if let Ok(v) = std::env::var("AGNES_PROXY_GUARD_BAN") {

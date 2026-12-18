@@ -9,7 +9,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub struct Store {
     conn: Mutex<Connection>,
     keep_rows: i64,
+    /// Max stored Responses-API conversations kept (oldest pruned).
+    resp_keep: i64,
+    /// Max age of a stored response in seconds (0 = keep by count only).
+    resp_ttl: i64,
     writes: AtomicU64,
+    resp_writes: AtomicU64,
 }
 
 #[derive(Debug, Clone)]
@@ -35,6 +40,28 @@ pub struct SlotRow {
     pub note: String,
 }
 
+/// One stored Responses-API turn: the whole item list (input + output) is
+/// denormalised so `previous_response_id` resolution is a single row read.
+#[derive(Debug, Clone)]
+pub struct ResponseRow {
+    pub id: String,
+    pub created_at: i64,
+    pub user_id: i64,
+    pub prev_id: Option<String>,
+    pub model: String,
+    /// JSON array: full item list for the next turn.
+    pub items: String,
+    /// JSON array: this turn's output items.
+    pub output_items: String,
+    /// JSON object: request echo fields (instructions/tools/temperature/...).
+    pub meta: String,
+    pub status: String,
+    /// JSON object: `incomplete_details` (null when completed).
+    pub incomplete: String,
+    /// JSON object: usage.
+    pub usage: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct LogRow {
     pub ts: i64,
@@ -49,7 +76,12 @@ pub struct LogRow {
 }
 
 impl Store {
-    pub fn open(path: &str, keep_rows: i64) -> Result<Arc<Self>, String> {
+    pub fn open_with(
+        path: &str,
+        keep_rows: i64,
+        resp_keep: i64,
+        resp_ttl: i64,
+    ) -> Result<Arc<Self>, String> {
         let conn = Connection::open(path).map_err(|e| format!("open db {path}: {e}"))?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(|e| e.to_string())?;
@@ -92,6 +124,21 @@ impl Store {
                 k TEXT PRIMARY KEY,
                 v TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS responses (
+                id TEXT PRIMARY KEY,
+                created_at INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                prev_id TEXT,
+                model TEXT NOT NULL,
+                items TEXT NOT NULL,
+                output_items TEXT NOT NULL,
+                meta TEXT NOT NULL,
+                status TEXT NOT NULL,
+                incomplete TEXT NOT NULL DEFAULT 'null',
+                usage TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE INDEX IF NOT EXISTS idx_resp_created ON responses(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_resp_user ON responses(user_id, created_at DESC);
             "#,
         )
         .map_err(|e| e.to_string())?;
@@ -103,7 +150,10 @@ impl Store {
         Ok(Arc::new(Self {
             conn: Mutex::new(conn),
             keep_rows: keep_rows.max(1000),
+            resp_keep: resp_keep.max(100),
+            resp_ttl,
             writes: AtomicU64::new(0),
+            resp_writes: AtomicU64::new(0),
         }))
     }
 
@@ -227,6 +277,89 @@ impl Store {
             );
         }
         Ok(())
+    }
+
+    // ---- Responses-API history ----------------------------------------
+    pub fn insert_response(&self, r: &ResponseRow) -> Result<(), String> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO responses(id, created_at, user_id, prev_id, model, items, output_items, meta, status, incomplete, usage) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+             ON CONFLICT(id) DO UPDATE SET status = excluded.status, incomplete = excluded.incomplete, usage = excluded.usage",
+            params![
+                r.id,
+                r.created_at,
+                r.user_id,
+                r.prev_id,
+                r.model,
+                r.items,
+                r.output_items,
+                r.meta,
+                r.status,
+                r.incomplete,
+                r.usage
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        let n = self.resp_writes.fetch_add(1, Ordering::Relaxed) + 1;
+        if n % 64 == 0 {
+            let _ = conn.execute(
+                "DELETE FROM responses WHERE id IN (
+                     SELECT id FROM responses ORDER BY created_at DESC LIMIT -1 OFFSET ?1
+                 )",
+                params![self.resp_keep],
+            );
+            if self.resp_ttl > 0 {
+                let cutoff = crate::state::now_secs() as i64 - self.resp_ttl;
+                let _ = conn.execute(
+                    "DELETE FROM responses WHERE created_at < ?1",
+                    params![cutoff],
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn get_response(&self, id: &str) -> Result<Option<ResponseRow>, String> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, created_at, user_id, prev_id, model, items, output_items, meta, status, incomplete, usage \
+                 FROM responses WHERE id = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query(params![id]).map_err(|e| e.to_string())?;
+        match rows.next().map_err(|e| e.to_string())? {
+            Some(r) => {
+                let row = ResponseRow {
+                    id: r.get(0).map_err(|e| e.to_string())?,
+                    created_at: r.get(1).map_err(|e| e.to_string())?,
+                    user_id: r.get(2).map_err(|e| e.to_string())?,
+                    prev_id: r.get(3).map_err(|e| e.to_string())?,
+                    model: r.get(4).map_err(|e| e.to_string())?,
+                    items: r.get(5).map_err(|e| e.to_string())?,
+                    output_items: r.get(6).map_err(|e| e.to_string())?,
+                    meta: r.get(7).map_err(|e| e.to_string())?,
+                    status: r.get(8).map_err(|e| e.to_string())?,
+                    incomplete: r.get(9).map_err(|e| e.to_string())?,
+                    usage: r.get(10).map_err(|e| e.to_string())?,
+                };
+                Ok(Some(row))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Returns true when a row owned by `user_id` was deleted.
+    pub fn delete_response(&self, id: &str, user_id: i64) -> Result<bool, String> {
+        self.conn
+            .lock()
+            .execute(
+                "DELETE FROM responses WHERE id = ?1 AND user_id = ?2",
+                params![id, user_id],
+            )
+            .map(|n| n > 0)
+            .map_err(|e| e.to_string())
     }
 
     // ---- settings -----------------------------------------------------

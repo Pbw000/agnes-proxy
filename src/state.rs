@@ -312,6 +312,9 @@ pub struct AppState {
     /// video_id -> (slot name, expiry). Video polling must hit the account
     /// that created the task, so we pin it at creation time.
     pub video_slots: Arc<Mutex<HashMap<String, (String, u64)>>>,
+    /// Hot cache for `/v1/responses` `previous_response_id` lookups; the
+    /// SQLite table behind it is the durable copy.
+    pub resp_cache: Arc<Mutex<crate::responses::RespCache>>,
     pub admin: Arc<AdminAccount>,
     /// Per-IP brute-force guard (Bloom prefilter + exact tables).
     pub ipguard: Arc<IpGuard>,

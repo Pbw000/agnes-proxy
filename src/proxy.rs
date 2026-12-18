@@ -8,13 +8,19 @@
 //!   * a small buffered read of `POST /v1/videos` responses to learn the
 //!     `video_id -> slot` mapping (video polling is account-scoped upstream,
 //!     so the poll request must land on the same key).
+//!
+//! [`forward`] is shared with the Responses API front-end (`/v1/responses`),
+//! which translates its payload to a chat/completions request and reuses the
+//! same slot selection, retry and marking loop.
 
 use crate::lb;
-use crate::state::{AppState, now_secs};
+use crate::state::{AppState, Slot, User, now_secs};
 use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::Response;
+use bytes::Bytes;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -45,22 +51,13 @@ pub async fn proxy(State(st): State<AppState>, req: Request) -> Response {
         .map(|q| format!("?{q}"))
         .unwrap_or_default();
 
-    // ---- local key auth + per-key RPM cap -------------------------------
     let Some(user) = authenticate(&st, req.headers()) else {
         return json_err(401, "invalid proxy api key");
     };
-    if let Err(wait) = user.rpm.check(user.rpm_limit) {
-        let mut resp = json_err(
-            429,
-            &format!("local key rpm limit exceeded ({} rpm)", user.rpm_limit),
-        );
-        if let Ok(v) = HeaderValue::from_str(&wait.to_string()) {
-            resp.headers_mut().insert("retry-after", v);
-        }
+    if let Some(resp) = rpm_gate(&user) {
         return resp;
     }
 
-    // ---- body -----------------------------------------------------------
     let (parts, body) = req.into_parts();
     let body = match to_bytes(body, st.cfg.max_body_bytes).await {
         Ok(b) => b,
@@ -73,12 +70,80 @@ pub async fn proxy(State(st): State<AppState>, req: Request) -> Response {
     };
     let model = peek_model(&body);
 
-    // ---- upstream URL ---------------------------------------------------
+    // Video polling is account-scoped: pin to the slot that created the task.
+    let pinned: Option<String> = if path.starts_with("/agnesapi") {
+        query_param(&query, "video_id").and_then(|vid| {
+            let m = st.video_slots.lock();
+            m.get(&vid).map(|(slot, _)| slot.clone())
+        })
+    } else {
+        None
+    };
+
+    match forward(
+        &st,
+        &user,
+        method.clone(),
+        &path,
+        &query,
+        &parts.headers,
+        body,
+        seed,
+        &model,
+        pinned.as_deref(),
+        &path,
+        t0,
+    )
+    .await
+    {
+        Ok(f) => {
+            // Learn video_id -> slot while the body is small.
+            if method == Method::POST && path == "/v1/videos" && f.code < 300 {
+                match maybe_pin_video(&st, &f.slot.name, f.resp).await {
+                    Ok(resp) => resp,
+                    Err(resp) => pass_through(resp),
+                }
+            } else {
+                pass_through(f.resp)
+            }
+        }
+        Err(resp) => resp,
+    }
+}
+
+/// A live upstream response plus the slot that produced it.
+pub struct Forward {
+    pub resp: reqwest::Response,
+    pub slot: Arc<Slot>,
+    pub code: u16,
+}
+
+/// Slot selection + retry + marking loop, shared by the byte-for-byte proxy
+/// and the Responses API front-end.
+///
+/// Returns `Err(response)` with a client-facing JSON error once every attempt
+/// failed (all slots unavailable, or `max_retries` marked responses).
+/// A `2xx`/`4xx` that is *not* a slot-marking code (401/402/403/429) is
+/// returned as `Ok` so the caller can decide what to do with it.
+#[allow(clippy::too_many_arguments)]
+pub async fn forward(
+    st: &AppState,
+    user: &User,
+    method: Method,
+    path: &str,
+    query: &str,
+    headers: &HeaderMap,
+    body: Bytes,
+    seed: u64,
+    model: &str,
+    pinned: Option<&str>,
+    log_path: &str,
+    t0: Instant,
+) -> Result<Forward, Response> {
     let url = format!("{}{}{}", st.cfg.upstream, path, query);
 
-    // ---- forward headers (auth is replaced per-slot) --------------------
     let mut fwd = HeaderMap::new();
-    for (k, v) in parts.headers.iter() {
+    for (k, v) in headers.iter() {
         let name = k.as_str();
         if HOP_BY_HOP.contains(&name)
             || name == "authorization"
@@ -90,22 +155,12 @@ pub async fn proxy(State(st): State<AppState>, req: Request) -> Response {
         fwd.insert(k.clone(), v.clone());
     }
 
-    // Video polling is account-scoped: pin to the slot that created the task.
-    let pinned: Option<String> = if path.starts_with("/agnesapi") {
-        query_param(&query, "video_id").and_then(|vid| {
-            let m = st.video_slots.lock();
-            m.get(&vid).map(|(slot, _)| slot.clone())
-        })
-    } else {
-        None
-    };
-
     let max_tries = st.cfg.max_retries.max(1);
     let mut last_err = String::from("no slot available");
     let mut last_status = 503u16;
 
     for attempt in 0..max_tries {
-        let Some((slot, probe)) = pick_slot(&st, pinned.as_deref(), seed) else {
+        let Some((slot, probe)) = pick_slot(st, pinned, seed) else {
             last_err = "all slots unavailable (exhausted / invalid / cooling)".into();
             last_status = 503;
             break;
@@ -125,7 +180,7 @@ pub async fn proxy(State(st): State<AppState>, req: Request) -> Response {
                     .unwrap_or_else(|_| HeaderValue::from_static("")),
             )
             .body(body.clone());
-        if let Some(ct) = parts.headers.get("content-type") {
+        if let Some(ct) = headers.get("content-type") {
             req_builder = req_builder.header("content-type", ct.clone());
         }
 
@@ -155,10 +210,10 @@ pub async fn proxy(State(st): State<AppState>, req: Request) -> Response {
                     last_status = code;
                     slot.inflight.fetch_sub(1, Ordering::Relaxed);
                     log(
-                        &st,
+                        st,
                         &user.name,
-                        &path,
-                        &model,
+                        log_path,
+                        model,
                         &slot.name,
                         probe,
                         code,
@@ -173,31 +228,11 @@ pub async fn proxy(State(st): State<AppState>, req: Request) -> Response {
                     slot.mark_ok();
                 }
 
-                // Learn video_id -> slot while the body is small.
-                if method == Method::POST && path == "/v1/videos" && code < 300 {
-                    match maybe_pin_video(&st, &slot.name, resp).await {
-                        Ok(resp) => {
-                            slot.inflight.fetch_sub(1, Ordering::Relaxed);
-                            log(
-                                &st, &user.name, &path, &model, &slot.name, probe, code, t0, "",
-                            );
-                            return resp;
-                        }
-                        Err(resp) => {
-                            slot.inflight.fetch_sub(1, Ordering::Relaxed);
-                            log(
-                                &st, &user.name, &path, &model, &slot.name, probe, code, t0, "",
-                            );
-                            return pass_through(resp);
-                        }
-                    }
-                }
-
                 slot.inflight.fetch_sub(1, Ordering::Relaxed);
                 log(
-                    &st, &user.name, &path, &model, &slot.name, probe, code, t0, "",
+                    st, &user.name, log_path, model, &slot.name, probe, code, t0, "",
                 );
-                return pass_through(resp);
+                return Ok(Forward { resp, slot, code });
             }
             Err(e) => {
                 slot.mark_net_err(&e);
@@ -210,26 +245,22 @@ pub async fn proxy(State(st): State<AppState>, req: Request) -> Response {
     }
 
     log(
-        &st,
+        st,
         &user.name,
-        &path,
-        &model,
+        log_path,
+        model,
         "-",
         0,
         last_status,
         t0,
         &last_err,
     );
-    json_err(last_status, &last_err)
+    Err(json_err(last_status, &last_err))
 }
 
 /// Slot selection runs in a synchronous helper so the read guard never spans
 /// an await (parking_lot guards are not `Send`).
-fn pick_slot(
-    st: &AppState,
-    pinned: Option<&str>,
-    seed: u64,
-) -> Option<(std::sync::Arc<crate::state::Slot>, usize)> {
+fn pick_slot(st: &AppState, pinned: Option<&str>, seed: u64) -> Option<(Arc<Slot>, usize)> {
     let ring = st.slots.read();
     if let Some(name) = pinned {
         if let Some(s) = ring.iter().find(|s| s.name == name) {
@@ -391,7 +422,7 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn authenticate(st: &AppState, headers: &HeaderMap) -> Option<std::sync::Arc<crate::state::User>> {
+pub(crate) fn authenticate(st: &AppState, headers: &HeaderMap) -> Option<Arc<User>> {
     let raw = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
@@ -405,6 +436,21 @@ fn authenticate(st: &AppState, headers: &HeaderMap) -> Option<std::sync::Arc<cra
         return None;
     }
     st.auth(key)
+}
+
+/// Per-key RPM cap; returns the ready 429 response when exceeded.
+pub(crate) fn rpm_gate(user: &User) -> Option<Response> {
+    let Err(wait) = user.rpm.check(user.rpm_limit) else {
+        return None;
+    };
+    let mut resp = json_err(
+        429,
+        &format!("local key rpm limit exceeded ({} rpm)", user.rpm_limit),
+    );
+    if let Ok(v) = HeaderValue::from_str(&wait.to_string()) {
+        resp.headers_mut().insert("retry-after", v);
+    }
+    Some(resp)
 }
 
 fn peek_model(body: &[u8]) -> String {

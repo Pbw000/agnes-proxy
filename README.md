@@ -105,8 +105,10 @@ GET  /admin/api/logs?limit=100
 ## 接口面
 
 ```
-/v1/chat/completions      OpenAI 兼容（含 stream）
-/v1/responses, /v1/messages
+/v1/chat/completions      OpenAI 兼容（含 stream），字节透传
+/v1/responses             OpenAI Responses 协议（本地翻译成 chat/completions，见下）
+/v1/responses/{id}        GET 读回 / DELETE 删除
+/v1/messages              透传上游（Anthropic 风格）
 /v1/images/generations    文生图 / 图生图 / 多图合成
 /v1/videos                POST 创建（异步）
 /agnesapi?video_id=...    GET 轮询
@@ -116,6 +118,34 @@ GET  /admin/api/logs?limit=100
 ```
 
 鉴权：`Authorization: Bearer sk-agnes-...` 或 `x-api-key`。
+
+## Responses API（`/v1/responses`）
+
+标准 OpenAI Responses 协议，**上游只收 chat/completions**：请求在本地翻译后走与 `/v1/chat/completions` 完全相同的槽位选择 / 探测 / 标记循环。
+
+```
+POST   /v1/responses                   创建（stream / 非 stream）
+GET    /v1/responses/{id}              读回已存响应
+GET    /v1/responses/{id}/input_items  完整条目列表（历史 + 本轮输出）
+DELETE /v1/responses/{id}              删除
+```
+
+- **会话状态在本地**：`previous_response_id` 命中内存热缓存（默认 4096 条）或 SQLite 一行 —— 每轮把整段 `items` 冗余存下来，解析链式请求不需要遍历链路，也**不产生第二次上游往返**。`store=false` 则不落库，该 id 之后不可复用。
+- **槽位粘性**：种子取整段历史里**第一条 user 消息**，与 `/v1/chat/completions` 同一算法 —— 同一会话无论走哪个接口都钉在同一上游账户。
+- **请求映射**：`instructions`→system；`input`（字符串或条目数组）→ messages（`input_text` / `input_image` / `function_call` / `function_call_output` / `developer` 角色全支持）；`tools`（function）→ chat tools；`tool_choice`、`text.format`（json_schema / json_object）→ `response_format`；`max_output_tokens`→`max_tokens`；`temperature` / `top_p` / `parallel_tool_calls` / `user` 直传。托管工具（`web_search_preview` 等）没有 chat 等价物，静默丢弃。
+- **流式**：逐条吐标准事件 `response.created → response.in_progress → response.output_item.added → response.content_part.added → response.output_text.delta / response.function_call_arguments.delta → …done → response.completed`（`length` 截断为 `response.incomplete`，上游报错为 `response.failed`），每条带 `sequence_number`。
+- **租户隔离**：历史按网关 Key 的用户归属，别人的 `previous_response_id` / `id` 一律 400 / 404。
+- **保留**：`history_keep_rows`（默认 20000 条）+ `history_ttl_secs`（默认 7 天）裁剪，`history_cache_size` 控制热缓存。
+
+```bash
+# 第一轮
+curl http://127.0.0.1:8090/v1/responses -H "Authorization: Bearer sk-agnes-..."   -d '{"model":"agnes-3.0-flash","instructions":"简洁回答","input":"1+1=?"}'
+
+# 第二轮只发新输入，历史由本地补齐
+curl http://127.0.0.1:8090/v1/responses -H "Authorization: Bearer sk-agnes-..."   -d '{"model":"agnes-3.0-flash","previous_response_id":"resp_...","input":"再乘 10"}'
+```
+
+回归脚本：`python test_responses.py http://127.0.0.1:8090 <admin_token> <model>`（创建/续写/读回/删除/租户隔离/SSE 顺序共 26 项）。
 
 ## 运行
 

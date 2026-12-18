@@ -9,12 +9,14 @@ mod crypto;
 mod ipguard;
 mod lb;
 mod proxy;
+mod responses;
+mod sse;
 mod state;
 mod store;
 mod time_buckets;
 
 use axum::Router;
-use axum::routing::{any, get};
+use axum::routing::{any, get, post};
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -35,7 +37,13 @@ async fn main() -> Result<(), String> {
     let guard_window = cfg.guard_window_secs;
     let guard_ban = cfg.guard_ban_secs;
     let crypto = Arc::new(crypto::Crypto::load(&cfg.data_dir)?);
-    let store = store::Store::open(&cfg.db_path, cfg.log_keep_rows)?;
+    let store = store::Store::open_with(
+        &cfg.db_path,
+        cfg.log_keep_rows,
+        cfg.history_keep_rows,
+        cfg.history_ttl_secs,
+    )?;
+    let history_cache_size = cfg.history_cache_size;
 
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
@@ -57,6 +65,7 @@ async fn main() -> Result<(), String> {
         log_tx,
         started_at: state::now_secs(),
         video_slots: Arc::new(Mutex::new(HashMap::new())),
+        resp_cache: Arc::new(Mutex::new(responses::RespCache::new(history_cache_size))),
         admin: Arc::new(state::AdminAccount {
             username: RwLock::new(String::new()),
             pw_tag: RwLock::new(String::new()),
@@ -116,6 +125,17 @@ async fn main() -> Result<(), String> {
     // Every API surface sits behind the ban gate. Static console assets do not:
     // a banned IP can still load the page, but cannot talk to any endpoint.
     let api = Router::new()
+        // Responses API: translated to chat/completions, conversation state
+        // (`previous_response_id`) kept in our own SQLite.
+        .route("/v1/responses", post(responses::create))
+        .route(
+            "/v1/responses/{id}",
+            get(responses::get).delete(responses::delete),
+        )
+        .route(
+            "/v1/responses/{id}/input_items",
+            get(responses::input_items),
+        )
         .route("/v1/{*path}", any(proxy::proxy))
         .route("/v1", any(proxy::proxy))
         .route("/agnesapi", any(proxy::proxy))

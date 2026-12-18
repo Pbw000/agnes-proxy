@@ -8,8 +8,10 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "bytes",
+ "futures-util",
  "hex",
  "llm_auth",
+ "memchr",
  "parking_lot",
  "rand",
  "reqwest",

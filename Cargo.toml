@@ -9,7 +9,9 @@ description = "Low-latency multi-tenant proxy for Agnes AI (chat / image / video
 llm_auth = { path = "vendor/llm_auth" }
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio", "json", "query", "macros"] }
 bytes = "1"
+futures-util = "0.3"
 hex = "0.4"
+memchr = "2"
 parking_lot = "0.12"
 rand = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
