@@ -69,7 +69,11 @@ impl BlobStore {
         Ok(Self {
             dir,
             shards,
-            shard_bytes: (max_bytes / SHARDS).max(1),
+            shard_bytes: if max_bytes == 0 {
+                0
+            } else {
+                (max_bytes / SHARDS).max(1)
+            },
         })
     }
 
@@ -180,6 +184,9 @@ impl BlobStore {
     }
 
     fn remember(&self, sha: &str, value: Arc<String>) {
+        if self.shard_bytes == 0 {
+            return;
+        }
         let mut c = self.shard(sha).lock();
         if c.map.insert(sha.into(), value.clone()).is_none() {
             c.order.push_back(sha.into());

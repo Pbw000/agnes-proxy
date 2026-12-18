@@ -79,7 +79,7 @@ struct Shard {
 
 impl RespCache {
     pub fn new(cap: usize) -> Self {
-        let cap_per_shard = (cap / SHARDS).max(1);
+        let cap_per_shard = if cap == 0 { 0 } else { (cap / SHARDS).max(1) };
         let shards = (0..SHARDS)
             .map(|_| Mutex::new(Shard::default()))
             .collect::<Vec<_>>()
@@ -101,6 +101,9 @@ impl RespCache {
     }
 
     pub fn put(&self, stored: Arc<Stored>) {
+        if self.cap_per_shard == 0 {
+            return;
+        }
         let mut shard = self.shard(&stored.id).lock();
         let id = stored.id.clone();
         if shard.map.insert(id.clone(), stored).is_none() {
