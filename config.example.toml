@@ -37,18 +37,10 @@ max_body_bytes = 134217728
 log_keep_rows = 20000
 
 # ---------------------------------------------------------------------------
-# Slots = upstream Agnes API keys. These are imported into the encrypted
-# database on first start only; afterwards manage them in the console.
-# Quota is per *account*, so each key should come from a distinct account.
+# Upstream Agnes keys are NOT configured here. They live encrypted in the
+# database (ChaCha20-Poly1305, master key from AGNES_PROXY_MASTER_KEY or
+# data/master.key) and are added/edited/tested from the console.
+#
+# Optional first-run seed only: an [[slots]] list or AGNES_PROXY_SLOTS="k1,k2"
+# is imported once, when the slot table is empty, then ignored forever.
 # ---------------------------------------------------------------------------
-[[slots]]
-name = "acct-a"
-key = "sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-
-[[slots]]
-name = "acct-b"
-key = "sk-yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
-
-[[slots]]
-name = "acct-c"
-key = "sk-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"

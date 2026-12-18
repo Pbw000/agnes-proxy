@@ -5,3 +5,5 @@ config.toml.bak
 *.db-shm
 *.db-wal
 data/
+
+.secrets_backup.toml

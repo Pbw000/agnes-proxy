@@ -120,9 +120,11 @@ GET  /admin/api/logs?limit=100
 ## 运行
 
 ```bash
-cp config.example.toml config.toml   # 填 admin_token；[[slots]] 仅首次启动时导入
+cp config.example.toml config.toml   # 只需 admin_token
 cargo run --release
 ```
+
+上游 Key **不写在配置文件里**：首次启动后打开控制台「上游密钥 → 添加」即可，入库即加密（ChaCha20-Poly1305），之后重启直接从库加载。可选的首次种子：`AGNES_PROXY_SLOTS="sk-a,sk-b"`（仅在槽位表为空时导入一次）。
 
 或纯环境变量：
 
@@ -130,7 +132,7 @@ cargo run --release
 AGNES_PROXY_ADMIN_TOKEN=xxx AGNES_PROXY_SLOTS="sk-a,sk-b,sk-c" cargo run --release
 ```
 
-首次登录控制台：打开 `http://127.0.0.1:8090/`，用户名 `admin`，密码 = `config.admin_token`。之后上游 Key 与网关 Key 全部在控制台管理，不再读 `[[slots]]`。
+首次登录控制台：打开 `http://127.0.0.1:8090/`，用户名 `admin`，密码 = `config.admin_token`。上游 Key 与网关 Key 全部在控制台管理，`config.toml` 里没有任何密钥。
 
 ```bash
 curl http://127.0.0.1:8090/v1/chat/completions \

@@ -139,9 +139,9 @@ impl Config {
 
         cfg.upstream = cfg.upstream.trim_end_matches('/').to_string();
         if cfg.slots.is_empty() {
-            return Err(
-                "no upstream slots configured (config.toml [[slots]] or AGNES_PROXY_SLOTS)".into(),
-            );
+            // Not fatal: slots normally live in the encrypted DB and are
+            // managed from the console. This list is only a first-run seed.
+            eprintln!("[config] no [[slots]] seed; using the encrypted slot store");
         }
         if cfg.admin_token == "change-me-please" {
             eprintln!("[config] WARNING: default admin_token in use, set a real one");
