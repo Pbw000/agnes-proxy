@@ -4,25 +4,25 @@
 //!
 //! | state | structure | access pattern |
 //! |---|---|---|
-//! | failures | `BloomRing<8, 256>`, one window per `window_secs` (default 120 s) | read on every login attempt, written only on a failure |
-//! | bans | 2-slot flip blacklist, one epoch per `ban_secs` (default 1800 s) | **read on every API request** by the middleware, written only when an IP escalates |
-//!
-//! Keeping the two apart means the per-request ban check takes a read lock and
-//! never waits behind a login failure write.
+//! | failures | `BloomRing<8, 256>`, one window per `window_secs` | read on every login attempt, written only on a failure |
+//! | bans | 2-slot flip blacklist, one epoch per `ban_secs` | **read on every API request**, written only when an IP escalates |
 //!
 //! Escalation: 3 filled windows → 12-bit proof of work, 4–7 → 16 bits, all 8
-//! windows → long ban (1–2 epochs, i.e. 30–60 minutes).
+//! windows → long ban (1–2 epochs, 30–60 minutes by default).
 //!
-//! Challenges are stateless (`HMAC(secret, ip_hash ‖ difficulty ‖ minute)`), so
-//! the guard holds no per-IP records at all.
+//! Challenges are stateless — `HMAC(secret, ip_hash ‖ difficulty ‖ minute)` —
+//! so the guard keeps no per-IP records at all.
 
-use crate::bloom::Bloom;
-use crate::time_buckets::BloomRing;
+pub mod bloom;
+pub mod ring;
+
+use bloom::Bloom;
 use llm_auth::mac::Mac;
 use parking_lot::RwLock;
+use ring::BloomRing;
 use sha2::{Digest, Sha256};
 
-/// Windows of failure history. Filling every one escalates to a ban.
+/// Windows of failure history; filling every one escalates to a ban.
 const SEEN_WINDOWS: usize = 8;
 const SEEN_WORDS: usize = 256;
 const BAN_WORDS: usize = 512;
@@ -44,25 +44,17 @@ pub struct Challenge {
     pub difficulty: u8,
 }
 
-// ---------------------------------------------------------------------------
-// Failure ring (short history)
-// ---------------------------------------------------------------------------
-
 struct Fails {
     window: u64,
     ring: BloomRing<SEEN_WINDOWS, SEEN_WORDS>,
 }
 
 impl Fails {
-    const fn const_new() -> Self {
-        Self {
+    fn new() -> Box<Self> {
+        Box::new(Self {
             window: 0,
             ring: BloomRing::new(),
-        }
-    }
-
-    fn needs_tick(&self, now: u64, period: u64) -> bool {
-        self.window == 0 || now / period > self.window
+        })
     }
 
     fn tick(&mut self, now: u64, period: u64) {
@@ -71,81 +63,83 @@ impl Fails {
             self.window = w;
             return;
         }
-        while self.window < w {
-            self.ring.step();
-            self.window += 1;
+        if w <= self.window {
+            return;
         }
+        // A long idle period only needs to clear the whole ring; stepping the
+        // exact number of missed windows would be unbounded work.
+        let steps = (w - self.window).min(SEEN_WINDOWS as u64);
+        for _ in 0..steps {
+            self.ring.step();
+        }
+        self.window = w;
+    }
+
+    fn needs_tick(&self, now: u64, period: u64) -> bool {
+        self.window == 0 || now / period > self.window
     }
 
     fn count(&self, key: u64) -> usize {
         self.ring.hits(key).count()
     }
-
-    fn insert(&mut self, key: u64) {
-        self.ring.insert(key);
-    }
 }
-
-// ---------------------------------------------------------------------------
-// Flip blacklist (long bans)
-// ---------------------------------------------------------------------------
 
 struct FlipBan {
     slots: [Bloom<BAN_WORDS>; 2],
     active: usize,
-    epoch_start: u64,
+    /// Index of the epoch the current active slot belongs to.
+    epoch: u64,
 }
 
 impl FlipBan {
-    const fn const_new() -> Self {
-        Self {
+    fn new() -> Box<Self> {
+        Box::new(Self {
             slots: [const { Bloom::new() }; 2],
             active: 0,
-            epoch_start: 0,
-        }
+            epoch: 0,
+        })
     }
 
     fn needs_tick(&self, now: u64, period: u64) -> bool {
-        self.epoch_start == 0 || now >= self.epoch_start + period
+        self.epoch == 0 || now / period > self.epoch
     }
 
     fn tick(&mut self, now: u64, period: u64) {
-        if self.epoch_start == 0 {
-            self.epoch_start = now - now % period;
+        let epoch = now / period;
+        if self.epoch == 0 {
+            self.epoch = epoch;
             return;
         }
-        while now >= self.epoch_start + period {
+        if epoch <= self.epoch {
+            return;
+        }
+        if epoch - self.epoch >= 2 {
+            // Everything served its full life; both slots are stale.
+            self.slots[0].clear();
+            self.slots[1].clear();
+            self.active = 0;
+        } else {
             self.active = 1 - self.active;
-            self.epoch_start += period;
-            // Wipe the demoted slot: its bans already served two epochs and it
-            // is promoted again next flip.
             self.slots[1 - self.active].clear();
         }
+        self.epoch = epoch;
     }
 
     fn contains(&self, key: u64) -> bool {
         self.slots[self.active].contains(key)
     }
 
-    /// Write into both slots: the active one serves now, the standby one keeps
-    /// the ban alive across the next flip.
+    /// Write both slots: the active one serves now, the standby one keeps the
+    /// ban alive across the next flip.
     fn ban(&mut self, key: u64) {
         self.slots[self.active].insert(key);
         self.slots[1 - self.active].insert(key);
     }
 
     fn remaining(&self, now: u64, period: u64) -> u64 {
-        (self.epoch_start + period).saturating_sub(now)
+        ((self.epoch + 1) * period).saturating_sub(now)
     }
 }
-
-// All three live in `.bss` — constructing them on the stack would overflow.
-static FAILS: RwLock<Fails> = RwLock::new(Fails::const_new());
-static BAN: RwLock<FlipBan> = RwLock::new(FlipBan::const_new());
-
-// ---------------------------------------------------------------------------
-// Guard
-// ---------------------------------------------------------------------------
 
 pub struct IpGuard {
     salt: u64,
@@ -155,6 +149,8 @@ pub struct IpGuard {
     window_secs: u64,
     /// One ban epoch (seconds).
     ban_secs: u64,
+    fails: RwLock<Box<Fails>>,
+    bans: RwLock<Box<FlipBan>>,
 }
 
 impl IpGuard {
@@ -164,6 +160,8 @@ impl IpGuard {
             secret: Mac::new(&rand::random::<[u8; 32]>()),
             window_secs: window_secs.max(1),
             ban_secs: ban_secs.max(1),
+            fails: RwLock::new(Fails::new()),
+            bans: RwLock::new(FlipBan::new()),
         }
     }
 
@@ -176,22 +174,17 @@ impl IpGuard {
         u64::from_le_bytes(d[..8].try_into().expect("8 bytes"))
     }
 
-    fn window(&self) -> u64 {
-        crate::state::now_secs()
-    }
-
     /// Cheap gate for every request: `Some(remaining_secs)` when banned.
-    /// Read-locked on the hot path.
     pub fn is_banned(&self, ip: &str) -> Option<u64> {
         let key = self.hash(ip);
-        let now = self.window();
+        let now = crate::time::now_secs();
         {
-            let b = BAN.read();
+            let b = self.bans.read();
             if !b.needs_tick(now, self.ban_secs) {
                 return b.contains(key).then(|| b.remaining(now, self.ban_secs));
             }
         }
-        let mut b = BAN.write();
+        let mut b = self.bans.write();
         b.tick(now, self.ban_secs);
         b.contains(key).then(|| b.remaining(now, self.ban_secs))
     }
@@ -199,14 +192,14 @@ impl IpGuard {
     /// Failing windows observed for this IP (0..=SEEN_WINDOWS).
     pub fn failures(&self, ip: &str) -> usize {
         let key = self.hash(ip);
-        let now = self.window();
+        let now = crate::time::now_secs();
         {
-            let f = FAILS.read();
+            let f = self.fails.read();
             if !f.needs_tick(now, self.window_secs) {
                 return f.count(key);
             }
         }
-        let mut f = FAILS.write();
+        let mut f = self.fails.write();
         f.tick(now, self.window_secs);
         f.count(key)
     }
@@ -221,7 +214,7 @@ impl IpGuard {
             return self.ban(ip);
         }
         match difficulty_for(n) {
-            Some(d) => Verdict::Challenge { difficulty: d },
+            Some(difficulty) => Verdict::Challenge { difficulty },
             None => Verdict::Ok,
         }
     }
@@ -229,30 +222,30 @@ impl IpGuard {
     /// Record a failed attempt and report the new escalation level.
     pub fn on_fail(&self, ip: &str) -> Verdict {
         let key = self.hash(ip);
-        let now = self.window();
+        let now = crate::time::now_secs();
         let n = {
-            let mut f = FAILS.write();
+            let mut f = self.fails.write();
             f.tick(now, self.window_secs);
-            f.insert(key);
+            f.ring.insert(key);
             f.count(key)
         };
         if n >= FAIL_BAN {
             return self.ban(ip);
         }
         match difficulty_for(n) {
-            Some(d) => Verdict::Challenge { difficulty: d },
+            Some(difficulty) => Verdict::Challenge { difficulty },
             None => Verdict::Ok,
         }
     }
 
-    /// Bloom filters cannot forget a key, so a successful login does not
-    /// reset anything: the history ages out of the ring on its own.
+    /// Bloom filters cannot forget a key, so success resets nothing: the
+    /// history ages out of the ring on its own.
     pub fn on_success(&self, _ip: &str) {}
 
     fn ban(&self, ip: &str) -> Verdict {
         let key = self.hash(ip);
-        let now = self.window();
-        let mut b = BAN.write();
+        let now = crate::time::now_secs();
+        let mut b = self.bans.write();
         b.tick(now, self.ban_secs);
         b.ban(key);
         Verdict::Banned {
@@ -262,7 +255,7 @@ impl IpGuard {
 
     /// Stateless challenge: the id commits to (ip, difficulty, minute).
     pub fn issue_challenge(&self, ip: &str, difficulty: u8) -> Challenge {
-        let id = self.challenge_id(ip, difficulty, crate::state::now_secs() / 60);
+        let id = self.challenge_id(ip, difficulty, crate::time::now_secs() / 60);
         Challenge { id, difficulty }
     }
 
@@ -276,19 +269,17 @@ impl IpGuard {
     }
 
     /// Verify a proof-of-work answer against the current and previous minute.
-    /// The difficulty is re-derived from the live failure count, so an answer
+    /// Difficulty is re-derived from the live failure count, so an answer
     /// minted at a lower level stops working once the level rises.
     pub fn verify_challenge(&self, ip: &str, id: &str, nonce: u64) -> bool {
-        let n = self.failures(ip);
-        let Some(difficulty) = difficulty_for(n) else {
+        let Some(difficulty) = difficulty_for(self.failures(ip)) else {
             return false;
         };
-        let now = crate::state::now_secs();
-        let minute = now / 60;
-        let ok = [minute, minute.saturating_sub(1)]
+        let minute = crate::time::now_secs() / 60;
+        let fresh = [minute, minute.saturating_sub(1)]
             .iter()
             .any(|m| self.challenge_id(ip, difficulty, *m) == id);
-        ok && pow_ok(id, nonce, difficulty)
+        fresh && pow_ok(id, nonce, difficulty)
     }
 }
 
@@ -302,13 +293,12 @@ fn difficulty_for(failures: usize) -> Option<u8> {
     }
 }
 
-/// `sha256(challenge || nonce_le)` must start with `difficulty` zero bits.
+/// `sha256(challenge ‖ nonce_le)` must start with `difficulty` zero bits.
 pub fn pow_ok(challenge: &str, nonce: u64, difficulty: u8) -> bool {
     let mut h = Sha256::new();
     h.update(challenge.as_bytes());
     h.update(nonce.to_le_bytes());
-    let d = h.finalize();
-    leading_zero_bits(&d) >= difficulty as u32
+    leading_zero_bits(&h.finalize()) >= difficulty as u32
 }
 
 fn leading_zero_bits(d: &[u8]) -> u32 {

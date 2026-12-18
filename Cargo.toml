@@ -1,9 +1,17 @@
 [package]
 name = "agnes-proxy"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Low-latency multi-tenant proxy for Agnes AI (chat / image / video) with deterministic slot-hash load balancing"
+
+[lib]
+name = "agnes_proxy"
+path = "src/lib.rs"
+
+[[bin]]
+name = "agnes-proxy"
+path = "src/main.rs"
 
 [dependencies]
 llm_auth = { path = "vendor/llm_auth" }
@@ -19,10 +27,14 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
+thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "fs", "io-util"] }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 
 [profile.release]
 lto = "thin"

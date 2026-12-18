@@ -1,30 +1,25 @@
 //! Zero-copy peeks into JSON request bodies.
 //!
-//! `/v1/chat/completions` is forwarded byte-for-byte, so the only reason to
-//! look inside a request body is to derive the slot seed and the model name
-//! for logging. Parsing the whole body into a [`serde_json::Value`] copies
-//! every string in it — for a request carrying base64 images that is tens of
-//! megabytes of allocation (and the matching allocator/GC cost) on the hot
-//! path, for data we throw away.
-//!
-//! Everything here borrows from the request buffer instead:
+//! `/v1/chat/completions` is forwarded byte-for-byte, so the only reasons to
+//! look inside a body are the slot seed and the model name for logging.
+//! Building a [`serde_json::Value`] for that would copy every string — tens of
+//! megabytes for a base64 image request — so everything here borrows from the
+//! request buffer:
 //!
 //! * [`top_level_str`] walks bytes and stops at the first requested key;
 //! * [`first_user_text`] deserialises a handful of *borrowed* fields
-//!   (`Cow<'a, str>`, `&RawValue`) and lets serde skip the rest without
-//!   materialising it.
+//!   (`Cow<'a, str>`, `&RawValue`) and lets serde skip the rest.
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::borrow::Cow;
 
-/// Value of the first top-level key (in document order) that appears in
-/// `keys`, borrowed from `buf`.
+/// Value of the first top-level key (document order) present in `keys`,
+/// borrowed from `buf`.
 ///
-/// Keys inside nested objects/arrays and inside string values are ignored:
-/// the scanner tracks depth and skips string bodies escape-aware, so a
-/// payload string containing `"model"` cannot spoof the result. Escaped
-/// values (`\uXXXX`) are reported as absent — callers fall back.
+/// Nested keys and keys inside string values are ignored: the scanner tracks
+/// depth and skips string bodies escape-aware. Escaped values are reported as
+/// absent so callers fall back to a stable hash of raw bytes.
 pub fn top_level_str<'a>(buf: &'a [u8], keys: &[&[u8]]) -> Option<&'a str> {
     let mut i = 0usize;
     let mut depth = 0usize;
@@ -33,15 +28,9 @@ pub fn top_level_str<'a>(buf: &'a [u8], keys: &[&[u8]]) -> Option<&'a str> {
             b'"' => {
                 let (end, escaped) = scan_string(buf, i + 1)?;
                 if depth == 1 && !escaped && keys.iter().any(|k| *k == &buf[i + 1..end]) {
-                    let mut j = end + 1;
-                    while j < buf.len() && buf[j].is_ascii_whitespace() {
-                        j += 1;
-                    }
+                    let mut j = skip_ws(buf, end + 1);
                     if j < buf.len() && buf[j] == b':' {
-                        j += 1;
-                        while j < buf.len() && buf[j].is_ascii_whitespace() {
-                            j += 1;
-                        }
+                        j = skip_ws(buf, j + 1);
                         if j < buf.len() && buf[j] == b'"' {
                             let (vend, vescaped) = scan_string(buf, j + 1)?;
                             if vescaped {
@@ -67,6 +56,14 @@ pub fn top_level_str<'a>(buf: &'a [u8], keys: &[&[u8]]) -> Option<&'a str> {
     None
 }
 
+#[inline]
+fn skip_ws(buf: &[u8], mut j: usize) -> usize {
+    while j < buf.len() && buf[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    j
+}
+
 /// Position of the closing quote (exclusive) and whether the string carried
 /// any escape sequence.
 fn scan_string(buf: &[u8], start: usize) -> Option<(usize, bool)> {
@@ -77,7 +74,6 @@ fn scan_string(buf: &[u8], start: usize) -> Option<(usize, bool)> {
             b'\\' => {
                 escaped = true;
                 j += 2;
-                continue;
             }
             b'"' => return Some((j, escaped)),
             _ => j += 1,
@@ -86,12 +82,12 @@ fn scan_string(buf: &[u8], start: usize) -> Option<(usize, bool)> {
     None
 }
 
-/// `model` of a chat/completions or responses request, borrowed.
+/// `model` of a chat/completions or Responses request, borrowed.
 pub fn model(body: &[u8]) -> Option<&str> {
     top_level_str(body, &[b"model"])
 }
 
-/// Async video task id, borrowed.
+/// Async video task id, borrowed (`video_id` / `id` / `task_id`).
 pub fn video_id(body: &[u8]) -> Option<&str> {
     top_level_str(body, &[b"video_id", b"id", b"task_id"])
 }
@@ -122,10 +118,10 @@ struct Part<'a> {
     text: Option<&'a RawValue>,
 }
 
-/// Text of the first user message (or `prompt` / `input`), borrowed from the
-/// buffer. Message objects are inspected one by one and the walk stops at the
-/// first user turn, so a request whose images sit behind the first message is
-/// not scanned to the end.
+/// Text of the first user message (or `prompt` / `input`), borrowed.
+///
+/// Messages are inspected one by one and the walk stops at the first user
+/// turn, so images behind it are never scanned to the end.
 pub fn first_user_text(body: &[u8]) -> Option<Cow<'_, str>> {
     let b: Body<'_> = serde_json::from_slice(body).ok()?;
     if let Some(msgs) = &b.messages {
@@ -136,13 +132,13 @@ pub fn first_user_text(body: &[u8]) -> Option<Cow<'_, str>> {
             if m.role.as_deref() != Some("user") {
                 continue;
             }
-            if let Some(t) = m.content.and_then(text_of) {
-                if !t.is_empty() {
-                    return Some(t);
-                }
+            if let Some(t) = m.content.and_then(text_of)
+                && !t.is_empty()
+            {
+                return Some(t);
             }
         }
-        // No user text (tools-only turn): hash the first message verbatim.
+        // Tools-only turn: hash the first message verbatim for stability.
         if let Some(first) = msgs.first() {
             return Some(Cow::Borrowed(first.get()));
         }
@@ -215,10 +211,11 @@ mod tests {
 
     #[test]
     fn video_id_any_of_the_three_keys() {
-        let body = br#"{"task_id":"t-1","url":"http://x"}"#;
-        assert_eq!(video_id(body), Some("t-1"));
-        let body = br#"{"video_id":"v-9"}"#;
-        assert_eq!(video_id(body), Some("v-9"));
+        assert_eq!(
+            video_id(br#"{"task_id":"t-1","url":"http://x"}"#),
+            Some("t-1")
+        );
+        assert_eq!(video_id(br#"{"video_id":"v-9"}"#), Some("v-9"));
     }
 
     #[test]
@@ -250,7 +247,6 @@ mod tests {
 
     #[test]
     fn first_user_text_does_not_allocate_images() {
-        // 4 MiB of base64 in a *non-user* turn: must be skipped, not copied.
         let img = "B".repeat(4 * 1024 * 1024);
         let body = format!(
             r#"{{"messages":[{{"role":"system","content":"s"}},{{"role":"user","content":[{{"type":"text","text":"hi"}},{{"type":"image_url","image_url":{{"url":"data:image/png;base64,{img}"}}}}]}}]}}"#

@@ -21,6 +21,26 @@ client ──(sk-agnes-xxx)──▶ AgnesProxy ──(sk-upstream slot N)──
 
 图形化控制台已内嵌（原生 JS，无构建），用户/Key/槽位/日志全部可管。
 
+## 源码结构（v0.2 重写）
+
+按子系统拆分，每个模块持有自己的数据与锁，跨模块只传最小上下文：
+
+| 路径 | 职责 |
+|---|---|
+| `src/app.rs` | 运行时组合：`AppState`、路由表、启动/优雅退出 |
+| `src/config.rs` | TOML + 环境变量，类型化并快速失败 |
+| `src/gateway/` | 字节级转发、槽位重试/标记、视频任务钉位 |
+| `src/responses/` | Responses API：借用式请求模型、翻译、类型化事件流、历史 |
+| `src/slots/` | 上游槽位环、状态机、确定性选择 |
+| `src/users.rs` | 网关 Key（sha256 寻址）与无锁 RPM 窗口 |
+| `src/store/` | SQLite 持久化 + 单写线程（日志批处理 / 历史落库） |
+| `src/guard/` | 按 IP 的 Bloom 失败环、翻转黑名单、无状态 PoW |
+| `src/blobs.rs` | 内容寻址的 inline 图片存储（分片缓存） |
+| `src/admin/` | 控制台 API、会话鉴权、内嵌前端 |
+| `src/http.rs` / `src/error.rs` | 响应构造、头策略、类型化错误 |
+
+热路径原则：转发的请求/响应体始终是 `Bytes`/流，不重新序列化；Responses 翻译层只借用请求缓冲；已知 schema 全部用 `#[derive(Deserialize/Serialize)]` 结构体，`serde_json::Value` 仅出现在测试与上游错误透传。
+
 ## 槽位算法
 
 ```
@@ -62,17 +82,20 @@ for i in 0..N:  slot[(home+i) % N] 若 available → 选中，probe=i
 - **上游 Key 加密存储**：`slots.key_enc = ChaCha20-Poly1305(seal)`（vendored `llm_auth`），明文只在内存。主密钥来自 `AGNES_PROXY_MASTER_KEY`（64 hex）或首次启动自动生成的 `data/master.key` —— **丢了它，库里的 Key 全部无法解密**。
 - **管理员单账号**：无注册端点。首次启动用 `config.admin_token` 作为初始密码（用户名 `admin`），控制台内改密；密码以 HMAC-SHA256 keyed tag 存库（DB 泄露也无法离线爆破）。
 - **会话**：HS512 JWT（8h），HttpOnly + SameSite=Lax cookie；API 客户端可用 `Authorization: Bearer <jwt>`。`x-admin-token` 保留给脚本。
-- **防爆破（按 IP，无 HashMap）**：三块固定内存状态，来自 `llm-utils` 的 Bloom 方案，**失败环与黑名单是两把独立的 `RwLock`**（黑名单每次请求都要读，不能和登录写锁排队）：
+- **防爆破（按 IP，无 HashMap）**：每个实例持有固定内存状态（`Box` 放在堆上），**失败环与黑名单是两把独立的 `RwLock`**（黑名单每次请求都要读，不能和登录写锁排队）：
   - 失败历史 = `BloomRing<8, 256>`，每 `guard_window_secs`（默认 120s）补一个窗口 ⇒ 16 分钟。失败次数 = 命中的窗口数，同一窗口内重复失败合并计 1 次。
   - 3 个窗口 → PoW 12 bits，4–7 个窗口 → 16 bits，**8 个窗口占满 → 长时间黑名单**。
   - 黑名单 = **2 槽翻转**，每 `guard_ban_secs`（默认 1800s）翻转一次；ban 写入两槽 ⇒ 实际封禁 30–60 分钟。固定内存、无过期记账。
   - challenge 无状态：`id = HMAC(secret, ip_hash‖difficulty‖minute)`，绑定难度 —— 难度一升旧答案立即作废。
   - **只返回状态码**：登录失败 `401` 空 body，challenge 只回 `{"c","d"}` 两个字段，封禁 `429` + `Retry-After` 且 body 为空 —— 不区分用户名/密码错，不泄露原因。
   - **中间件只挂在 API 端点**（`/v1/*`、`/agnesapi`、`/admin/api/*`）：被封 IP 拿 `403`/`429` 空 body，控制台静态资源仍可加载。
-  - 全部 `static` 布局（`.bss`），避免大数组在 1 MiB 栈上溢出。
+  - 失败环 / 黑名单按实例持有（不再用进程级 `static`），测试与多实例互不干扰。
 - **网关 Key 独立 RPM**：固定 60 秒窗口，超限 429 + `Retry-After`，0 = 不限。
 
-端到端验证脚本：`python test_ipguard.py`（失败阶梯 → 12/16 bits PoW → 封禁 → 代理 403 / 管理端 429）。
+端到端验证脚本：
+
+- `cargo test`：43 个单元测试 + `tests/e2e_text.rs`（进程内 mock 上游，覆盖 chat 非流式/流式、Responses 创建/续写/读回/删除、租户隔离、SSE 顺序、视频钉位、403 额度耗尽切换、RPM 上限）。
+- `python test_ipguard.py`：失败阶梯 → 12/16 bits PoW → 封禁 → 代理 403 / 管理端 429。
 
 ## 控制台
 

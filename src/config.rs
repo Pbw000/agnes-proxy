@@ -1,10 +1,16 @@
-//! Configuration loading: TOML file + environment overrides.
+//! Configuration: TOML file plus `AGNES_PROXY_*` environment overrides.
+//!
+//! Upstream keys are deliberately *not* part of the steady-state
+//! configuration — they live sealed in SQLite and are managed from the
+//! console. `[[slots]]` (or `AGNES_PROXY_SLOTS`) is only a first-run seed that
+//! is imported once while the slot table is empty.
 
 use serde::Deserialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+/// One upstream key offered as a first-run seed.
 #[derive(Debug, Clone, Deserialize)]
-pub struct SlotCfg {
+pub struct SlotSeed {
     pub name: String,
     pub key: String,
 }
@@ -12,14 +18,20 @@ pub struct SlotCfg {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     pub listen: String,
+    /// Initial console password (user `admin`) and the legacy `x-admin-token`
+    /// value for scripts.
     pub admin_token: String,
+    /// Upstream base URL, without a trailing slash.
     pub upstream: String,
+    /// Re-selection attempts on 402/429/401/403 before giving up.
     #[serde(default = "d_max_retries")]
     pub max_retries: usize,
+    /// Base cooldown for a 429, doubled per consecutive hit, capped.
     #[serde(default = "d_cooldown")]
     pub rate_limit_cooldown_secs: u64,
     #[serde(default = "d_cooldown_max")]
     pub rate_limit_cooldown_max_secs: u64,
+    /// Per-slot concurrent request cap; 0 = unlimited.
     #[serde(default)]
     pub slot_max_inflight: usize,
     #[serde(default = "d_max_body")]
@@ -30,26 +42,23 @@ pub struct Config {
     pub db_path: String,
     #[serde(default = "d_data_dir")]
     pub data_dir: String,
-    /// Length of one brute-force failure window (seconds).
+    /// Length of one brute-force failure window.
     #[serde(default = "d_guard_window")]
     pub guard_window_secs: u64,
-    /// One ban epoch (seconds); bans last 1–2 epochs.
+    /// One ban epoch; bans survive 1–2 epochs.
     #[serde(default = "d_guard_ban")]
     pub guard_ban_secs: u64,
-    /// Max Responses-API conversations kept in SQLite (oldest pruned).
     #[serde(default = "d_hist_keep")]
     pub history_keep_rows: i64,
-    /// Max age (seconds) of a stored response; 0 = keep by count only.
+    /// Max age of a stored response; 0 = keep by count only.
     #[serde(default = "d_hist_ttl")]
     pub history_ttl_secs: i64,
-    /// In-memory LRU-ish cache size for `previous_response_id` lookups.
     #[serde(default = "d_hist_cache")]
     pub history_cache_size: usize,
-    /// Byte budget for the in-memory image-blob cache.
     #[serde(default = "d_blob_cache")]
     pub blob_cache_bytes: usize,
     #[serde(default)]
-    pub slots: Vec<SlotCfg>,
+    pub slots: Vec<SlotSeed>,
 }
 
 fn d_max_retries() -> usize {
@@ -62,7 +71,7 @@ fn d_cooldown_max() -> u64 {
     600
 }
 fn d_max_body() -> usize {
-    128 * 1024 * 1024
+    128 * 1024 * 1024 // bytes — 4 MiB base64 images plus a long video prompt
 }
 fn d_log_keep() -> i64 {
     20_000
@@ -92,113 +101,148 @@ fn d_blob_cache() -> usize {
     64 << 20
 }
 
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            listen: "0.0.0.0:8090".into(),
+            admin_token: "change-me-please".into(),
+            upstream: "https://api.agnes-ai.cn".into(),
+            max_retries: d_max_retries(),
+            rate_limit_cooldown_secs: d_cooldown(),
+            rate_limit_cooldown_max_secs: d_cooldown_max(),
+            slot_max_inflight: 0,
+            max_body_bytes: d_max_body(),
+            log_keep_rows: d_log_keep(),
+            db_path: d_db(),
+            data_dir: d_data_dir(),
+            guard_window_secs: d_guard_window(),
+            guard_ban_secs: d_guard_ban(),
+            history_keep_rows: d_hist_keep(),
+            history_ttl_secs: d_hist_ttl(),
+            history_cache_size: d_hist_cache(),
+            blob_cache_bytes: d_blob_cache(),
+            slots: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("read config {path}")]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("parse config {path}")]
+    Parse {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
+    #[error("environment variable {name} is not a valid {kind}")]
+    Env {
+        name: &'static str,
+        kind: &'static str,
+    },
+}
+
 impl Config {
-    pub fn load() -> anyhow_like::Result<Self> {
+    /// Load `$AGNES_PROXY_CONFIG` (default `config.toml`) and overlay the
+    /// environment. A missing file is not an error: defaults + env apply.
+    #[allow(clippy::result_large_err)]
+    pub fn load() -> Result<Self, ConfigError> {
         let path = std::env::var("AGNES_PROXY_CONFIG").unwrap_or_else(|_| "config.toml".into());
-        let mut cfg: Config = if Path::new(&path).exists() {
-            let text =
-                std::fs::read_to_string(&path).map_err(|e| format!("read config {path}: {e}"))?;
-            toml::from_str(&text).map_err(|e| format!("parse config {path}: {e}"))?
+        let mut cfg = if Path::new(&path).exists() {
+            let text = std::fs::read_to_string(&path).map_err(|source| ConfigError::Read {
+                path: PathBuf::from(&path),
+                source,
+            })?;
+            toml::from_str::<Config>(&text).map_err(|source| ConfigError::Parse {
+                path: PathBuf::from(&path),
+                source,
+            })?
         } else {
-            eprintln!("[config] {path} not found, using defaults + env");
-            Config {
-                listen: "0.0.0.0:8090".into(),
-                admin_token: "change-me-please".into(),
-                upstream: "https://api.agnes-ai.cn".into(),
-                max_retries: d_max_retries(),
-                rate_limit_cooldown_secs: d_cooldown(),
-                rate_limit_cooldown_max_secs: d_cooldown_max(),
-                slot_max_inflight: 0,
-                max_body_bytes: d_max_body(),
-                log_keep_rows: d_log_keep(),
-                db_path: d_db(),
-                data_dir: d_data_dir(),
-                guard_window_secs: d_guard_window(),
-                guard_ban_secs: d_guard_ban(),
-                history_keep_rows: d_hist_keep(),
-                history_ttl_secs: d_hist_ttl(),
-                history_cache_size: d_hist_cache(),
-                blob_cache_bytes: d_blob_cache(),
-                slots: Vec::new(),
-            }
+            eprintln!("[config] {path} not found, using defaults + environment");
+            Self::default()
         };
 
+        cfg.apply_env()?;
+        cfg.upstream = cfg.upstream.trim_end_matches('/').to_string();
+        if cfg.slots.is_empty() {
+            eprintln!("[config] no [[slots]] seed; slots come from the encrypted store");
+        }
+        if cfg.admin_token == "change-me-please" {
+            eprintln!("[config] WARNING: default admin_token in use");
+        }
+        Ok(cfg)
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn apply_env(&mut self) -> Result<(), ConfigError> {
         if let Ok(v) = std::env::var("AGNES_PROXY_LISTEN") {
-            cfg.listen = v;
+            self.listen = v;
         }
         if let Ok(v) = std::env::var("AGNES_PROXY_ADMIN_TOKEN") {
-            cfg.admin_token = v;
+            self.admin_token = v;
         }
         if let Ok(v) = std::env::var("AGNES_PROXY_UPSTREAM") {
-            cfg.upstream = v;
+            self.upstream = v;
         }
         if let Ok(v) = std::env::var("AGNES_PROXY_DB") {
-            cfg.db_path = v;
+            self.db_path = v;
         }
         if let Ok(v) = std::env::var("AGNES_PROXY_DATA_DIR") {
-            cfg.data_dir = v;
+            self.data_dir = v;
         }
-        if let Ok(v) = std::env::var("AGNES_PROXY_GUARD_WINDOW") {
-            if let Ok(n) = v.parse() {
-                cfg.guard_window_secs = n;
-            }
+        if let Some(n) = env_num("AGNES_PROXY_GUARD_WINDOW")? {
+            self.guard_window_secs = n;
         }
-        if let Ok(v) = std::env::var("AGNES_PROXY_HISTORY_KEEP") {
-            if let Ok(n) = v.parse() {
-                cfg.history_keep_rows = n;
-            }
+        if let Some(n) = env_num("AGNES_PROXY_GUARD_BAN")? {
+            self.guard_ban_secs = n;
         }
-        if let Ok(v) = std::env::var("AGNES_PROXY_HISTORY_TTL") {
-            if let Ok(n) = v.parse() {
-                cfg.history_ttl_secs = n;
-            }
+        if let Some(n) = env_num("AGNES_PROXY_HISTORY_KEEP")? {
+            self.history_keep_rows = n;
         }
-        if let Ok(v) = std::env::var("AGNES_PROXY_BLOB_CACHE") {
-            if let Ok(n) = v.parse() {
-                cfg.blob_cache_bytes = n;
-            }
+        if let Some(n) = env_num("AGNES_PROXY_HISTORY_TTL")? {
+            self.history_ttl_secs = n;
         }
-        if let Ok(v) = std::env::var("AGNES_PROXY_HISTORY_CACHE") {
-            if let Ok(n) = v.parse() {
-                cfg.history_cache_size = n;
-            }
+        if let Some(n) = env_num("AGNES_PROXY_BLOB_CACHE")? {
+            self.blob_cache_bytes = n;
         }
-        if let Ok(v) = std::env::var("AGNES_PROXY_GUARD_BAN") {
-            if let Ok(n) = v.parse() {
-                cfg.guard_ban_secs = n;
-            }
+        if let Some(n) = env_num("AGNES_PROXY_HISTORY_CACHE")? {
+            self.history_cache_size = n;
         }
-        // AGNES_PROXY_SLOTS="sk-a,sk-b,sk-c" (env wins over file)
+        // `AGNES_PROXY_SLOTS="sk-a,sk-b"` wins over the file.
         if let Ok(v) = std::env::var("AGNES_PROXY_SLOTS") {
-            let slots: Vec<SlotCfg> = v
+            let slots: Vec<SlotSeed> = v
                 .split(',')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .enumerate()
-                .map(|(i, key)| SlotCfg {
+                .map(|(i, key)| SlotSeed {
                     name: format!("env-{i}"),
                     key: key.to_string(),
                 })
                 .collect();
             if !slots.is_empty() {
-                cfg.slots = slots;
+                self.slots = slots;
             }
         }
-
-        cfg.upstream = cfg.upstream.trim_end_matches('/').to_string();
-        if cfg.slots.is_empty() {
-            // Not fatal: slots normally live in the encrypted DB and are
-            // managed from the console. This list is only a first-run seed.
-            eprintln!("[config] no [[slots]] seed; using the encrypted slot store");
-        }
-        if cfg.admin_token == "change-me-please" {
-            eprintln!("[config] WARNING: default admin_token in use, set a real one");
-        }
-        Ok(cfg)
+        Ok(())
     }
 }
 
-/// Minimal error alias so we don't pull in anyhow just for config.
-pub mod anyhow_like {
-    pub type Result<T> = std::result::Result<T, String>;
+#[allow(clippy::result_large_err)]
+fn env_num<T: std::str::FromStr>(name: &'static str) -> Result<Option<T>, ConfigError> {
+    let Ok(raw) = std::env::var(name) else {
+        return Ok(None);
+    };
+    raw.trim()
+        .parse::<T>()
+        .map(Some)
+        .map_err(|_| ConfigError::Env {
+            name,
+            kind: std::any::type_name::<T>(),
+        })
 }
