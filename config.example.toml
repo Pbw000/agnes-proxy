@@ -41,6 +41,7 @@ max_body_bytes = 134217728
 history_keep_rows = 20000     # max stored conversations (oldest pruned)
 history_ttl_secs = 604800     # max age in seconds (7d); 0 = keep by count only
 history_cache_size = 4096     # in-memory hot cache entries
+blob_cache_bytes = 67108864   # byte budget for cached image blobs (dedupe of inline data URLs)
 
 # Max request rows kept in SQLite (oldest pruned on write)
 log_keep_rows = 20000

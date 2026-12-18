@@ -7,3 +7,4 @@ config.toml.bak
 data/
 
 .secrets_backup.toml
+__pycache__/

@@ -36,64 +36,21 @@ pub fn pick(slots: &[Arc<Slot>], h: u64) -> Option<(Arc<Slot>, usize)> {
     None
 }
 
-/// Extract the hash seed from a request body without full deserialization of
-/// large payloads (base64 images/videos can be 100MB+).
+/// Extract the hash seed from a request body without building a JSON tree.
+///
+/// The peek borrows the first user message text straight out of the request
+/// buffer (see [`crate::peek`]), so a body carrying base64 images costs no
+/// allocation here. Bodies above the cap fall back to hashing the first
+/// 64 KiB, which stays deterministic (and sticky) for the same payload.
 pub fn seed_from_body(body: &[u8]) -> u64 {
     const PARSE_CAP: usize = 1 << 20; // 1 MiB
     if body.len() <= PARSE_CAP {
-        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) {
-            if let Some(seed) = seed_from_json(&v) {
-                return fnv1a64(seed.as_bytes());
-            }
+        if let Some(text) = crate::peek::first_user_text(body) {
+            return fnv1a64(text.as_bytes());
         }
     }
-    // Fallback: first 64 KiB of the raw body (deterministic, still sticky).
     let cap = body.len().min(64 * 1024);
     fnv1a64(&body[..cap])
-}
-
-/// First user message text (skips system/developer turns), else prompt/input.
-fn seed_from_json(v: &serde_json::Value) -> Option<String> {
-    if let Some(msgs) = v.get("messages").and_then(|m| m.as_array()) {
-        for m in msgs {
-            if m.get("role").and_then(|r| r.as_str()) == Some("user") {
-                if let Some(text) = content_text(m.get("content")) {
-                    if !text.is_empty() {
-                        return Some(text);
-                    }
-                }
-            }
-        }
-        // No user turn (e.g. tools-only): fall back to the whole message array.
-        if let Some(first) = msgs.first() {
-            return serde_json::to_string(first).ok();
-        }
-    }
-    if let Some(p) = v.get("prompt").and_then(|p| p.as_str()) {
-        return Some(p.to_string());
-    }
-    if let Some(i) = v.get("input").and_then(|i| i.as_str()) {
-        return Some(i.to_string());
-    }
-    None
-}
-
-fn content_text(c: Option<&serde_json::Value>) -> Option<String> {
-    match c? {
-        serde_json::Value::String(s) => Some(s.clone()),
-        serde_json::Value::Array(items) => {
-            let mut out = String::new();
-            for it in items {
-                if it.get("type").and_then(|t| t.as_str()) == Some("text") {
-                    if let Some(t) = it.get("text").and_then(|t| t.as_str()) {
-                        out.push_str(t);
-                    }
-                }
-            }
-            Some(out)
-        }
-        _ => None,
-    }
 }
 
 /// Debug helper: what statuses look like from the selector's view.

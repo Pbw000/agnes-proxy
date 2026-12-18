@@ -14,6 +14,7 @@
 //! same slot selection, retry and marking loop.
 
 use crate::lb;
+use crate::peek;
 use crate::state::{AppState, Slot, User, now_secs};
 use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
@@ -68,7 +69,9 @@ pub async fn proxy(State(st): State<AppState>, req: Request) -> Response {
     } else {
         lb::seed_from_body(&body)
     };
-    let model = peek_model(&body);
+    // Borrowed peek: no JSON tree is built for the body (it can be tens of
+    // megabytes of base64), only the small `model` string is copied out.
+    let model = peek::model(&body).unwrap_or_default().to_string();
 
     // Video polling is account-scoped: pin to the slot that created the task.
     let pinned: Option<String> = if path.starts_with("/agnesapi") {
@@ -87,7 +90,7 @@ pub async fn proxy(State(st): State<AppState>, req: Request) -> Response {
         &path,
         &query,
         &parts.headers,
-        body,
+        &body,
         seed,
         &model,
         pinned.as_deref(),
@@ -133,7 +136,7 @@ pub async fn forward(
     path: &str,
     query: &str,
     headers: &HeaderMap,
-    body: Bytes,
+    body: &Bytes,
     seed: u64,
     model: &str,
     pinned: Option<&str>,
@@ -380,15 +383,9 @@ async fn maybe_pin_video(
 }
 
 fn extract_video_id(body: &[u8]) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
-    for k in ["video_id", "id", "task_id"] {
-        if let Some(s) = v.get(k).and_then(|x| x.as_str()) {
-            if !s.is_empty() {
-                return Some(s.to_string());
-            }
-        }
-    }
-    None
+    peek::video_id(body)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 fn query_param(query: &str, key: &str) -> Option<String> {
@@ -451,16 +448,6 @@ pub(crate) fn rpm_gate(user: &User) -> Option<Response> {
         resp.headers_mut().insert("retry-after", v);
     }
     Some(resp)
-}
-
-fn peek_model(body: &[u8]) -> String {
-    if body.len() > (1 << 20) {
-        return String::new();
-    }
-    serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(str::to_string))
-        .unwrap_or_default()
 }
 
 #[allow(clippy::too_many_arguments)]

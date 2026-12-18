@@ -136,6 +136,9 @@ DELETE /v1/responses/{id}              删除
 - **流式**：逐条吐标准事件 `response.created → response.in_progress → response.output_item.added → response.content_part.added → response.output_text.delta / response.function_call_arguments.delta → …done → response.completed`（`length` 截断为 `response.incomplete`，上游报错为 `response.failed`），每条带 `sequence_number`。
 - **租户隔离**：历史按网关 Key 的用户归属，别人的 `previous_response_id` / `id` 一律 400 / 404。
 - **保留**：`history_keep_rows`（默认 20000 条）+ `history_ttl_secs`（默认 7 天）裁剪，`history_cache_size` 控制热缓存。
+- **零拷贝**：请求体不建 `serde_json::Value` 树。`src/peek.rs` 用借用结构（`Cow` / `&RawValue`）取 model、首条 user 文本、video_id；`/v1/responses` 的翻译层同样全部借用，chat 请求直接从借用片段 `to_writer` 写出，`&RawValue` 的字符串按原文拷贝（跳过转义扫描）。32 MiB 带图请求只有两份大缓冲：入站 body + 出站 chat body。
+- **图片去重**：历史里 ≥4 KiB 的 inline `data:` URL 按 sha256 落到 `data/blobs/`，条目只保留 `agnesproxy://blob/<sha>` —— 同图多轮不再重复存储/重编码（一条 5 轮带图对话从 ~40 MB 降到几百字节 + 1 份 blob）。对客户端透明：`GET /v1/responses/{id}` 与 `input_items` 仍返回原始 data URL，`/v1/chat/completions` 透传路径完全不受影响。
+- **实测**（8 MiB base64 图，release）：旧路径 `Value` 解析 3.4ms + 深拷贝 1.5ms + 重序列化 5.5ms（真实链路 5 次拷贝）；新路径借用解析 3.0ms + 翻译并写出 9.0ms，且第 2 轮起历史只有 312 B（旧路径每轮都要重新解析/序列化 8 MiB）。
 
 ```bash
 # 第一轮

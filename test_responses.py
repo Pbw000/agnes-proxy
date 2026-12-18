@@ -46,6 +46,39 @@ def check(name, cond, detail=""):
     print(("  ok   " if cond else "  FAIL ") + name + (f"  [{detail}]" if detail and not cond else ""))
 
 
+def make_png(size=96):
+    """Noise PNG (compresses poorly, so the data URL is > 4 KiB)."""
+    import base64
+    import random
+    import struct
+    import zlib
+
+    random.seed(7)
+    zero = bytes([0])
+    raw = b"".join(
+        zero + bytes(random.getrandbits(8) for _ in range(size * 3))
+        for _ in range(size)
+    )
+
+    def chunk(tag, data):
+        return (
+            struct.pack(">I", len(data))
+            + tag
+            + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        )
+
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+    signature = bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+    png = (
+        signature
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(raw, 9))
+        + chunk(b"IEND", b"")
+    )
+    return base64.b64encode(png).decode()
+
+
 def new_key(name):
     st, j = req("POST", "/admin/api/users", {"name": name, "rpm_limit": 0}, admin=ADMIN)
     assert st == 200, (st, j)
@@ -158,7 +191,54 @@ def main():
     else:
         check("stream: completed payload", False, "no response.completed data line")
 
-    # ---- 5. delete -----------------------------------------------------
+    # ---- 5. inline image: dedupe on write, original on read -------------
+    img_url = "data:image/png;base64," + make_png()
+    st, ri = req(
+        "POST",
+        "/v1/responses",
+        {
+            "model": MODEL,
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "What colour dominates this image? One word."},
+                        {"type": "input_image", "image_url": img_url},
+                    ],
+                }
+            ],
+            "max_output_tokens": 32,
+        },
+        key=key,
+    )
+    texti = output_text(ri) if isinstance(ri, dict) else ""
+    check("image: 200", st == 200, str(ri)[:300])
+    check("image: answered", bool(texti.strip()), str(ri)[:300])
+    ridi = ri.get("id")
+    st, items = req("GET", f"/v1/responses/{ridi}/input_items", key=key)
+    ok = st == 200 and any(
+        p.get("image_url") == img_url
+        for it in items.get("data", [])
+        for p in (it.get("content") or [])
+        if isinstance(p, dict)
+    )
+    check("image: original data URL served back (no blob ref leak)", ok, str(items)[:400])
+    check("image: no agnesproxy:// ref", "agnesproxy://" not in json.dumps(items))
+    st, ri2 = req(
+        "POST",
+        "/v1/responses",
+        {
+            "model": MODEL,
+            "previous_response_id": ridi,
+            "input": "Name the image again in one word.",
+            "max_output_tokens": 32,
+        },
+        key=key,
+    )
+    check("image: chained turn ok", st == 200 and bool(output_text(ri2).strip()), str(ri2)[:300])
+
+    # ---- 6. delete -----------------------------------------------------
     st, d = req("DELETE", f"/v1/responses/{rid1}", key=key)
     check("delete: 200 deleted=true", st == 200 and d.get("deleted") is True, str(d))
     st, _ = req("GET", f"/v1/responses/{rid1}", key=key)

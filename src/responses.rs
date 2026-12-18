@@ -12,6 +12,21 @@
 //!   conversation stays pinned to one upstream account across both surfaces
 //!   (the seed is the *first* user message of the conversation).
 //!
+//! # Memory model
+//!
+//! A request body may be 32 MiB of base64 images, so nothing here builds a
+//! `serde_json::Value` tree of the request:
+//!
+//! * [`Req`], [`ItemHead`] and [`PartHead`] borrow (`Cow<str>`, `&RawValue`),
+//!   so parsing the body allocates only small structure vectors;
+//! * the chat request is *serialised straight from those borrows* into one
+//!   output buffer (`serde_json::to_writer`) — image bytes are copied once,
+//!   from the request buffer into the outgoing body;
+//! * inline data URLs are content-addressed on write ([`crate::blobs`]) and
+//!   stored as `agnesproxy://blob/<sha>`, so a stored conversation does not
+//!   keep re-copying (or re-serialising) megabytes of base64 per turn. The
+//!   item list itself is spliced as raw JSON, never re-encoded.
+//!
 //! Supported surface:
 //!
 //! ```text
@@ -20,13 +35,9 @@
 //! GET    /v1/responses/{id}/input_items   full item list (input + output)
 //! DELETE /v1/responses/{id}               drop a stored response
 //! ```
-//!
-//! Request fields that map onto chat/completions: `model`, `instructions`,
-//! `input`, `tools` (function only), `tool_choice`, `temperature`, `top_p`,
-//! `max_output_tokens`, `parallel_tool_calls`, `user`, `text.format`,
-//! `stream`, `store`, `previous_response_id`. Everything else is echoed back
-//! and otherwise ignored.
 
+use crate::blobs::BLOB_PREFIX;
+use crate::peek;
 use crate::proxy;
 use crate::sse::SseReader;
 use crate::state::{AppState, User, now_secs};
@@ -37,20 +48,26 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures_util::stream;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use tokio::sync::mpsc;
 
+/// Inline payloads at least this big are moved to the blob store.
+const IMG_DEDUPE_MIN: usize = 4096;
+
 // ---------------------------------------------------------------------------
 // Local conversation store
 // ---------------------------------------------------------------------------
 
-/// One stored turn. `items` is the *whole* item list (everything before this
-/// turn + this turn's output), denormalised on purpose: resolving
-/// `previous_response_id` is then a single row read, no chain walk.
+/// One stored turn. `items_json` is the *whole* item list (everything before
+/// this turn + this turn's output) kept as raw JSON, denormalised on purpose:
+/// resolving `previous_response_id` is then a single row read, no chain walk.
 #[derive(Clone)]
 pub struct Stored {
     pub id: String,
@@ -58,12 +75,18 @@ pub struct Stored {
     pub user_id: i64,
     pub prev_id: Option<String>,
     pub model: String,
-    pub items: Vec<Value>,
+    pub items_json: Arc<String>,
     pub output: Vec<Value>,
     pub meta: Value,
     pub status: String,
     pub incomplete: Value,
     pub usage: Value,
+}
+
+impl Stored {
+    fn items(&self) -> Vec<&RawValue> {
+        serde_json::from_str(&self.items_json).unwrap_or_default()
+    }
 }
 
 /// Bounded hot cache in front of the SQLite table. FIFO eviction; the DB is
@@ -110,6 +133,326 @@ impl RespCache {
 }
 
 // ---------------------------------------------------------------------------
+// Borrowed request model
+// ---------------------------------------------------------------------------
+
+/// `input` is either a plain string or an array of items. A hand-written
+/// deserializer keeps it to a single pass over the body (serde would skip the
+/// field once and then a second pass would slice the array out).
+enum Input<'a> {
+    Text(Cow<'a, str>),
+    Items(Vec<&'a RawValue>),
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for Input<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V<'a>(std::marker::PhantomData<&'a ()>);
+        impl<'de: 'a, 'a> serde::de::Visitor<'de> for V<'a> {
+            type Value = Input<'a>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string or an array of items")
+            }
+            fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> Result<Input<'a>, E> {
+                Ok(Input::Text(Cow::Borrowed(v)))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Input<'a>, E> {
+                Ok(Input::Text(Cow::Owned(v.to_owned())))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Input<'a>, A::Error> {
+                let mut v = Vec::with_capacity(seq.size_hint().unwrap_or(8));
+                while let Some(item) = seq.next_element::<&'de RawValue>()? {
+                    v.push(item);
+                }
+                Ok(Input::Items(v))
+            }
+        }
+        d.deserialize_any(V(std::marker::PhantomData))
+    }
+}
+
+impl<'a> Input<'a> {
+    fn items(&self) -> &[&'a RawValue] {
+        match self {
+            Input::Text(_) => &[],
+            Input::Items(v) => v,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Input::Text(s) => s.is_empty(),
+            Input::Items(v) => v.is_empty(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Req<'a> {
+    #[serde(borrow, default)]
+    model: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    instructions: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    previous_response_id: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    input: Option<Input<'a>>,
+    #[serde(borrow, default)]
+    tools: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    tool_choice: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    text: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    metadata: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    truncation: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    user: Option<Cow<'a, str>>,
+    #[serde(default)]
+    stream: Option<bool>,
+    #[serde(default)]
+    store: Option<bool>,
+    #[serde(default)]
+    temperature: Option<f64>,
+    #[serde(default)]
+    top_p: Option<f64>,
+    #[serde(default)]
+    max_output_tokens: Option<u64>,
+    #[serde(default)]
+    parallel_tool_calls: Option<bool>,
+}
+
+/// One item of `input` / of a stored list, parsed field-by-field so unknown
+/// fields are skipped instead of materialised.
+#[derive(Deserialize)]
+struct ItemHead<'a> {
+    #[serde(borrow, rename = "type", default)]
+    ty: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    role: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    content: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    call_id: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    name: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    arguments: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    output: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct PartHead<'a> {
+    #[serde(borrow, rename = "type", default)]
+    ty: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    text: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    refusal: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    image_url: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    detail: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct ToolHead<'a> {
+    #[serde(borrow, rename = "type", default)]
+    ty: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    name: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    description: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    parameters: Option<&'a RawValue>,
+    #[serde(default)]
+    strict: Option<bool>,
+}
+
+// ---------------------------------------------------------------------------
+// Outgoing chat/completions payload (serialised from borrows)
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct ChatReq<'a> {
+    model: Cow<'a, str>,
+    messages: Vec<ChatMsg<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<StreamOpts>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parallel_tool_calls: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user: Option<Cow<'a, str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<Vec<ChatTool<'a>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<Tc<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<Rf<'a>>,
+}
+
+#[derive(Serialize)]
+struct StreamOpts {
+    include_usage: bool,
+}
+
+#[derive(Serialize)]
+struct ChatMsg<'a> {
+    role: Cow<'a, str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<Content<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<Vec<ChatCall<'a>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_call_id: Option<Cow<'a, str>>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Content<'a> {
+    Text(Cow<'a, str>),
+    Parts(Vec<Part<'a>>),
+}
+
+/// A JSON string that is either already encoded in the request buffer
+/// ([`RawValue`]: copied verbatim, no escaping scan) or produced from an
+/// owned/borrowed string (blob payloads, joined text).
+#[derive(Serialize)]
+#[serde(untagged)]
+enum RawOrStr<'a> {
+    Raw(&'a RawValue),
+    Text(Cow<'a, str>),
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Part<'a> {
+    Text {
+        #[serde(rename = "type")]
+        ty: &'static str,
+        text: RawOrStr<'a>,
+    },
+    Image {
+        #[serde(rename = "type")]
+        ty: &'static str,
+        image_url: ImageUrl<'a>,
+    },
+}
+
+#[derive(Serialize)]
+struct ImageUrl<'a> {
+    url: RawOrStr<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<Cow<'a, str>>,
+}
+
+/// Resolved form of one image occurrence, produced in walk order so the build
+/// pass can consume it without a key map.
+enum Resolved<'a> {
+    /// Emit this data URL (dedupe ref or blob payload).
+    Text(Cow<'a, str>),
+    /// Leave the value exactly as it arrived.
+    Raw,
+}
+
+#[derive(Serialize)]
+struct ChatCall<'a> {
+    id: Cow<'a, str>,
+    #[serde(rename = "type")]
+    ty: &'static str,
+    function: ChatCallFn<'a>,
+}
+
+#[derive(Serialize)]
+struct ChatCallFn<'a> {
+    name: Cow<'a, str>,
+    arguments: Cow<'a, str>,
+}
+
+#[derive(Serialize)]
+struct ChatTool<'a> {
+    #[serde(rename = "type")]
+    ty: &'static str,
+    function: ChatToolFn<'a>,
+}
+
+#[derive(Serialize)]
+struct ChatToolFn<'a> {
+    name: Cow<'a, str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<Cow<'a, str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parameters: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strict: Option<bool>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Tc<'a> {
+    Mode(&'a str),
+    Fn {
+        #[serde(rename = "type")]
+        ty: &'static str,
+        function: TcFn<'a>,
+    },
+}
+
+#[derive(Serialize)]
+struct TcFn<'a> {
+    name: Cow<'a, str>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Rf<'a> {
+    JsonObject {
+        #[serde(rename = "type")]
+        ty: &'static str,
+    },
+    Schema {
+        #[serde(rename = "type")]
+        ty: &'static str,
+        json_schema: RfSchema<'a>,
+    },
+}
+
+#[derive(Serialize)]
+struct RfSchema<'a> {
+    name: Cow<'a, str>,
+    schema: &'a RawValue,
+    strict: bool,
+}
+
+/// Text input shorthand, serialised as a one-item list for storage.
+#[derive(Serialize)]
+struct TextItem<'a> {
+    #[serde(rename = "type")]
+    ty: &'static str,
+    role: &'static str,
+    content: [TextPart<'a>; 1],
+}
+
+#[derive(Serialize)]
+struct TextPart<'a> {
+    #[serde(rename = "type")]
+    ty: &'static str,
+    text: &'a str,
+}
+
+// ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
 
@@ -127,82 +470,144 @@ pub async fn create(State(st): State<AppState>, req: Request) -> Response {
         Ok(b) => b,
         Err(_) => return err_json(413, "request body too large"),
     };
-    let v: Value = match serde_json::from_slice(&body) {
+    // Borrowed parse: no Value tree, no string copies (see module docs).
+    let r: Req<'_> = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => return err_json(400, &format!("invalid JSON body: {e}")),
     };
-    let model = v
-        .get("model")
-        .and_then(|m| m.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let model = r.model.as_deref().unwrap_or("").trim();
     if model.is_empty() {
         return err_json(400, "missing required parameter: 'model'");
     }
-    let want_stream = v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
-    let store = v.get("store").and_then(|s| s.as_bool()).unwrap_or(true);
-    let prev_id = v
-        .get("previous_response_id")
-        .and_then(|s| s.as_str())
-        .map(str::to_string)
-        .filter(|s| !s.is_empty());
+    let want_stream = r.stream.unwrap_or(false);
+    let store = r.store.unwrap_or(true);
+    let prev_id = r
+        .previous_response_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
-    // ---- history --------------------------------------------------------
+    // ---- input + history ------------------------------------------------
+    let Some(input) = r.input.as_ref() else {
+        return err_json(400, "missing required parameter: 'input'");
+    };
+    if input.is_empty() {
+        return err_json(400, "'input' is empty");
+    }
     let prev = match prev_id.as_deref() {
         Some(id) => match load(&st, &user, id).await {
             Ok(Some(p)) => Some(p),
-            Ok(None) => {
-                return err_json(400, &format!("previous response '{id}' not found"));
-            }
+            Ok(None) => return err_json(400, &format!("previous response '{id}' not found")),
             Err(e) => return err_json(500, &format!("history lookup failed: {e}")),
         },
         None => None,
     };
-    let mut items: Vec<Value> = prev.as_ref().map(|p| p.items.clone()).unwrap_or_default();
-    items.extend(normalize_input(v.get("input")));
-    if items.is_empty() {
-        return err_json(400, "missing required parameter: 'input'");
+    let tail_text = match input {
+        Input::Text(t) => Some(t.as_ref()),
+        Input::Items(_) => None,
+    };
+    let mut items: Vec<&RawValue> = prev.as_ref().map(|p| p.items()).unwrap_or_default();
+    items.extend_from_slice(input.items());
+    if items.is_empty() && tail_text.is_none() {
+        return err_json(400, "'input' has no convertible content");
     }
-    let messages = build_messages(v.get("instructions"), &items);
+
+    // ---- images: dedupe new payloads, load referenced blobs -------------
+    let base = body.as_ptr() as usize;
+    let mut dedupe_spans: Vec<(usize, usize)> = Vec::new();
+    let mut blob_shas: Vec<&str> = Vec::new();
+    for_each_image(&items, |url| match classify_image(url, &body) {
+        ImgKind::Inline => {
+            dedupe_spans.push((url.as_ptr() as usize - base, url.len()));
+        }
+        ImgKind::Blob(sha) => blob_shas.push(sha),
+        ImgKind::Keep => {}
+    });
+    // Refs are what gets *stored*; the payloads themselves stay in the blob
+    // store and are only materialised for requests that reference them.
+    let refs: Vec<String> = st
+        .blobs
+        .put_spans(body.clone(), dedupe_spans.clone())
+        .await
+        .into_iter()
+        .map(|sha| format!("{BLOB_PREFIX}{sha}"))
+        .collect();
+    let loaded = st.blobs.load_many(&blob_shas).await;
+    // Only *history* payloads need to be materialised again: an inline image
+    // of this request already sits in the buffer and is emitted verbatim.
+    let mut resolved: VecDeque<Resolved<'_>> = VecDeque::with_capacity(blob_shas.len());
+    for_each_image(&items, |url| match classify_image(url, &body) {
+        ImgKind::Blob(sha) => resolved.push_back(match loaded.get(sha) {
+            Some(data) => Resolved::Text(Cow::Borrowed(data.as_str())),
+            None => Resolved::Raw,
+        }),
+        _ => resolved.push_back(Resolved::Raw),
+    });
+
+    // ---- chat payload (serialised straight from the borrows) ------------
+    let messages = build_messages(r.instructions.as_deref(), &items, tail_text, &mut resolved);
     if messages.is_empty() {
         return err_json(400, "'input' has no convertible content");
     }
-    let seed = seed_of(&items);
+    let seed = seed_of(&items, tail_text);
+    let chat = ChatReq {
+        model: Cow::Borrowed(model),
+        messages,
+        stream: want_stream.then_some(true),
+        stream_options: want_stream.then_some(StreamOpts {
+            include_usage: true,
+        }),
+        temperature: r.temperature,
+        top_p: r.top_p,
+        max_tokens: r.max_output_tokens,
+        parallel_tool_calls: r.parallel_tool_calls,
+        user: r.user.clone(),
+        tools: {
+            let t = translate_tools(r.tools);
+            if t.is_empty() { None } else { Some(t) }
+        },
+        tool_choice: if translate_tools(r.tools).is_empty() {
+            None
+        } else {
+            translate_tool_choice(r.tool_choice)
+        },
+        response_format: translate_text_format(r.text),
+    };
+    let mut buf = Vec::with_capacity(body.len() + 4096);
+    if let Err(e) = serde_json::to_writer(&mut buf, &chat) {
+        return err_json(500, &format!("encode chat request: {e}"));
+    }
+    drop(chat);
+    let chat_body = Bytes::from(buf);
 
-    // ---- chat/completions payload --------------------------------------
-    let mut chat = json!({ "model": model, "messages": messages });
-    if want_stream {
-        chat["stream"] = json!(true);
-        chat["stream_options"] = json!({ "include_usage": true });
+    // ---- persistable form: raw new items with image refs spliced in -----
+    let mut spans: Vec<(usize, usize, &str)> = Vec::with_capacity(dedupe_spans.len());
+    for ((off, len), r) in dedupe_spans.iter().zip(refs.iter()) {
+        spans.push((*off, *len, r.as_str()));
     }
-    if let Some(t) = v.get("temperature").filter(|t| t.is_number()) {
-        chat["temperature"] = t.clone();
-    }
-    if let Some(t) = v.get("top_p").filter(|t| t.is_number()) {
-        chat["top_p"] = t.clone();
-    }
-    if let Some(m) = v.get("max_output_tokens").and_then(|m| m.as_u64()) {
-        chat["max_tokens"] = json!(m);
-    }
-    if let Some(p) = v.get("parallel_tool_calls").and_then(|p| p.as_bool()) {
-        chat["parallel_tool_calls"] = json!(p);
-    }
-    if let Some(u) = v.get("user").and_then(|u| u.as_str()) {
-        chat["user"] = json!(u);
-    }
-    let tools = translate_tools(v.get("tools"));
-    if !tools.is_empty() {
-        chat["tools"] = json!(tools);
-        if let Some(tc) = translate_tool_choice(v.get("tool_choice")) {
-            chat["tool_choice"] = tc;
+    let new_items_json = match input {
+        Input::Items(_) => rewrite_items(&body, input.items(), &spans),
+        Input::Text(text) => {
+            let mut v = Vec::with_capacity(text.len() + 128);
+            let _ = serde_json::to_writer(
+                &mut v,
+                &[TextItem {
+                    ty: "message",
+                    role: "user",
+                    content: [TextPart {
+                        ty: "input_text",
+                        text,
+                    }],
+                }],
+            );
+            String::from_utf8_lossy(&v).into_owned()
         }
-    }
-    if let Some(rf) = translate_text_format(v.get("text")) {
-        chat["response_format"] = rf;
-    }
+    };
+    let full_items_json = Arc::new(splice_items(
+        prev.as_ref().map(|p| p.items_json.as_str()).unwrap_or("[]"),
+        &new_items_json,
+    ));
 
-    let body = Bytes::from(serde_json::to_vec(&chat).unwrap_or_default());
     let mut hdrs = HeaderMap::new();
     hdrs.insert("content-type", HeaderValue::from_static("application/json"));
 
@@ -213,9 +618,9 @@ pub async fn create(State(st): State<AppState>, req: Request) -> Response {
         "/v1/chat/completions",
         "",
         &hdrs,
-        body,
+        &chat_body,
         seed,
-        &model,
+        model,
         None,
         "/v1/responses",
         t0,
@@ -225,8 +630,10 @@ pub async fn create(State(st): State<AppState>, req: Request) -> Response {
         Ok(f) => f,
         Err(resp) => return resp,
     };
+    drop(chat_body);
 
-    let meta = req_meta(&v, store);
+    let meta = req_meta(&r, store);
+    let model = model.to_string();
     if out.code >= 400 {
         // Upstream rejected the translated request: relay its error verbatim,
         // it is already `{"error": {...}}` shaped.
@@ -236,9 +643,28 @@ pub async fn create(State(st): State<AppState>, req: Request) -> Response {
     }
 
     if want_stream {
-        stream_response(st, user, out.resp, meta, model, prev_id, items, store)
+        stream_response(
+            st,
+            user,
+            out.resp,
+            meta,
+            model,
+            prev_id,
+            full_items_json,
+            store,
+        )
     } else {
-        json_response(st, user, out.resp, meta, model, prev_id, items, store).await
+        json_response(
+            st,
+            user,
+            out.resp,
+            meta,
+            model,
+            prev_id,
+            full_items_json,
+            store,
+        )
+        .await
     }
 }
 
@@ -269,22 +695,31 @@ pub async fn input_items(
     if let Some(resp) = proxy::rpm_gate(&user) {
         return resp;
     }
-    match load(&st, &user, &id).await {
-        Ok(Some(s)) => {
-            let first = s.items.first().and_then(item_id);
-            let last = s.items.last().and_then(item_id);
-            Json(json!({
-                "object": "list",
-                "data": s.items,
-                "first_id": first,
-                "last_id": last,
-                "has_more": false,
-            }))
-            .into_response()
-        }
-        Ok(None) => err_json(404, &format!("response '{id}' not found")),
-        Err(e) => err_json(500, &format!("history lookup failed: {e}")),
-    }
+    let s = match load(&st, &user, &id).await {
+        Ok(Some(s)) => s,
+        Ok(None) => return err_json(404, &format!("response '{id}' not found")),
+        Err(e) => return err_json(500, &format!("history lookup failed: {e}")),
+    };
+    let items = s.items();
+    let first = items
+        .first()
+        .and_then(|r| peek::top_level_str(r.get().as_bytes(), &[b"id"]));
+    let last = items
+        .last()
+        .and_then(|r| peek::top_level_str(r.get().as_bytes(), &[b"id"]));
+    // Inline blob refs so clients never see `agnesproxy://` URLs. The body is
+    // assembled as raw JSON (no parse of the stored list).
+    let inlined = inline_blobs(&st, &s.items_json).await;
+    let body = format!(
+        "{{\"object\":\"list\",\"data\":{},\"first_id\":{},\"last_id\":{},\"has_more\":false}}",
+        String::from_utf8_lossy(&inlined),
+        json!(first),
+        json!(last)
+    );
+    let mut resp = Response::new(Body::from(body));
+    resp.headers_mut()
+        .insert("content-type", HeaderValue::from_static("application/json"));
+    resp
 }
 
 /// `DELETE /v1/responses/{id}`
@@ -316,6 +751,7 @@ pub async fn delete(State(st): State<AppState>, Path(id): Path<String>, req: Req
 // Non-stream path
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 async fn json_response(
     st: AppState,
     user: Arc<User>,
@@ -323,7 +759,7 @@ async fn json_response(
     meta: Value,
     model: String,
     prev_id: Option<String>,
-    items: Vec<Value>,
+    items_json: Arc<String>,
     store: bool,
 ) -> Response {
     let bytes = match resp.bytes().await {
@@ -357,7 +793,7 @@ async fn json_response(
     r.normalize();
     let obj = r.to_json();
     if store {
-        persist(&st, &user, &r, &items).await;
+        persist(&st, &user, &r, items_json).await;
     }
     Json(obj).into_response()
 }
@@ -366,6 +802,7 @@ async fn json_response(
 // Stream path: chat/completions SSE -> Responses SSE events
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn stream_response(
     st: AppState,
     user: Arc<User>,
@@ -373,12 +810,15 @@ fn stream_response(
     meta: Value,
     model: String,
     prev_id: Option<String>,
-    items: Vec<Value>,
+    items_json: Arc<String>,
     store: bool,
 ) -> Response {
     let (tx, rx) = mpsc::channel::<String>(128);
     tokio::spawn(async move {
-        pump(st, user, upstream, tx, meta, model, prev_id, items, store).await;
+        pump(
+            st, user, upstream, tx, meta, model, prev_id, items_json, store,
+        )
+        .await;
     });
     let body = stream::unfold(rx, |mut rx| async move {
         rx.recv()
@@ -659,7 +1099,7 @@ async fn pump(
     meta: Value,
     model: String,
     prev_id: Option<String>,
-    items: Vec<Value>,
+    items_json: Arc<String>,
     store: bool,
 ) {
     let mut s = Streamer {
@@ -758,7 +1198,7 @@ async fn pump(
     s.r.incomplete = incomplete;
     s.r.normalize();
     if store {
-        persist(&st, &user, &s.r, &items).await;
+        persist(&st, &user, &s.r, items_json).await;
     }
     let obj = s.r.to_json();
     let terminal = if s.r.status == "completed" {
@@ -878,17 +1318,22 @@ fn stored_to_resp(s: &Stored) -> Resp {
 // Persistence
 // ---------------------------------------------------------------------------
 
-async fn persist(st: &AppState, user: &User, r: &Resp, items: &[Value]) {
-    let mut full = Vec::with_capacity(items.len() + r.output.len());
-    full.extend_from_slice(items);
-    full.extend(r.output.iter().cloned());
+async fn persist(st: &AppState, user: &User, r: &Resp, items_json: Arc<String>) {
+    // This turn's output items are appended to the raw item list as JSON text:
+    // the history is never re-encoded.
+    let full = if r.output.is_empty() {
+        items_json
+    } else {
+        let out = serde_json::to_string(&r.output).unwrap_or_else(|_| "[]".into());
+        Arc::new(splice_items(&items_json, &out))
+    };
     let stored = Arc::new(Stored {
         id: r.id.clone(),
         created_at: r.created_at,
         user_id: user.id,
         prev_id: r.prev_id.clone(),
         model: r.model.clone(),
-        items: full,
+        items_json: full.clone(),
         output: r.output.clone(),
         meta: r.meta.clone(),
         status: r.status.clone(),
@@ -904,7 +1349,7 @@ async fn persist(st: &AppState, user: &User, r: &Resp, items: &[Value]) {
         user_id: stored.user_id,
         prev_id: stored.prev_id.clone(),
         model: stored.model.clone(),
-        items: serde_json::to_string(&stored.items).unwrap_or_else(|_| "[]".into()),
+        items: (*stored.items_json).clone(),
         output_items: serde_json::to_string(&stored.output).unwrap_or_else(|_| "[]".into()),
         meta: serde_json::to_string(&stored.meta).unwrap_or_else(|_| "{}".into()),
         status: stored.status.clone(),
@@ -941,10 +1386,7 @@ async fn load(st: &AppState, user: &User, id: &str) -> Result<Option<Arc<Stored>
         user_id: row.user_id,
         prev_id: row.prev_id,
         model: row.model,
-        items: match parsed(&row.items, json!([])) {
-            Value::Array(a) => a,
-            _ => Vec::new(),
-        },
+        items_json: Arc::new(row.items),
         output: match parsed(&row.output_items, json!([])) {
             Value::Array(a) => a,
             _ => Vec::new(),
@@ -959,126 +1401,287 @@ async fn load(st: &AppState, user: &User, id: &str) -> Result<Option<Arc<Stored>
 }
 
 // ---------------------------------------------------------------------------
-// Translation: Responses request -> chat/completions
+// Image blobs
 // ---------------------------------------------------------------------------
 
-/// `input` is either a string or a list of items. String shorthand and
-/// `{role, content}` objects (no `type`) are normalised to message items.
-fn normalize_input(input: Option<&Value>) -> Vec<Value> {
-    let text_item = |s: &str| {
-        json!({
-            "type": "message", "role": "user",
-            "content": [{ "type": "input_text", "text": s }]
-        })
-    };
-    match input {
-        Some(Value::String(s)) => vec![text_item(s)],
-        Some(Value::Array(a)) => a
-            .iter()
-            .map(|it| match it {
-                Value::String(s) => text_item(s),
-                Value::Object(o) => {
-                    if o.contains_key("type") {
-                        it.clone()
-                    } else {
-                        let mut v = it.clone();
-                        v["type"] = json!("message");
-                        v
-                    }
-                }
-                _ => it.clone(),
-            })
-            .collect(),
-        _ => Vec::new(),
+enum ImgKind<'a> {
+    /// Inline data URL worth deduplicating.
+    Inline,
+    /// `agnesproxy://blob/<sha>` reference.
+    Blob(&'a str),
+    /// Anything else (http URL, short data URL).
+    Keep,
+}
+
+/// `body` is passed so that only payloads living in the *current* request can
+/// be deduplicated: a data URL that came out of the stored history (written by
+/// an older version) must stay inline, its byte range is not ours to rewrite.
+fn classify_image<'a>(url: &'a str, body: &[u8]) -> ImgKind<'a> {
+    if let Some(sha) = url.strip_prefix(BLOB_PREFIX) {
+        return ImgKind::Blob(sha);
+    }
+    if url.len() >= IMG_DEDUPE_MIN && url.starts_with("data:") {
+        let p = url.as_ptr() as usize;
+        let base = body.as_ptr() as usize;
+        if p >= base && p + url.len() <= base + body.len() {
+            return ImgKind::Inline;
+        }
+    }
+    ImgKind::Keep
+}
+
+/// Walk every image URL of every message item, in a fixed order, so that the
+/// resolve pass and the build pass stay aligned without a key map.
+fn for_each_image<'a>(items: &[&'a RawValue], mut f: impl FnMut(&'a str)) {
+    for raw in items {
+        let Ok(it) = serde_json::from_str::<ItemHead<'a>>(raw.get()) else {
+            continue;
+        };
+        if !is_message(it.ty.as_deref()) {
+            continue;
+        }
+        let Some(content) = it.content else { continue };
+        if content.get().as_bytes().first() != Some(&b'[') {
+            continue;
+        }
+        let Ok(parts) = serde_json::from_str::<Vec<PartHead<'a>>>(content.get()) else {
+            continue;
+        };
+        for p in parts {
+            if p.ty.as_deref() != Some("input_image") {
+                continue;
+            }
+            if let Some(url) = p.image_url.and_then(str_borrowed) {
+                f(url);
+            }
+        }
     }
 }
 
-fn build_messages(instructions: Option<&Value>, items: &[Value]) -> Vec<Value> {
-    let mut out = Vec::new();
-    if let Some(s) = instructions.and_then(|i| i.as_str()) {
-        if !s.trim().is_empty() {
-            out.push(json!({ "role": "system", "content": s }));
-        }
+/// Copy `buf`, replacing the given byte ranges with their refs.
+fn rewrite_spans(buf: &[u8], spans: &[(usize, usize, &str)]) -> Vec<u8> {
+    if spans.is_empty() {
+        return buf.to_vec();
     }
-    out.extend(items_to_messages(items));
+    let mut sorted: Vec<&(usize, usize, &str)> = spans.iter().collect();
+    sorted.sort_by_key(|(o, _, _)| *o);
+    let extra: usize = sorted
+        .iter()
+        .map(|(_, l, r)| r.len().saturating_sub(*l))
+        .sum();
+    let mut out = Vec::with_capacity(buf.len() + extra);
+    let mut pos = 0usize;
+    for (off, len, rep) in sorted {
+        let end = (*off).min(buf.len());
+        if end > pos {
+            out.extend_from_slice(&buf[pos..end]);
+        }
+        out.extend_from_slice(rep.as_bytes());
+        pos = (off + len).min(buf.len());
+    }
+    out.extend_from_slice(&buf[pos..]);
     out
 }
 
-fn items_to_messages(items: &[Value]) -> Vec<Value> {
-    let mut out = Vec::new();
+/// Re-serialise the new items (raw slices, comma separated) with image refs
+/// spliced in. Item bodies stay byte-for-byte; only the gaps between them are
+/// normalised to `,`.
+fn rewrite_items(body: &[u8], items: &[&RawValue], spans: &[(usize, usize, &str)]) -> String {
+    let base = body.as_ptr() as usize;
+    let mut out = String::with_capacity(body.len());
+    out.push('[');
+    for (i, it) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let raw = it.get();
+        let off = raw.as_ptr() as usize - base;
+        let end = off + raw.len();
+        let local: Vec<(usize, usize, &str)> = spans
+            .iter()
+            .filter(|(o, l, _)| *o >= off && o + l <= end)
+            .map(|(o, l, r)| (o - off, *l, *r))
+            .collect();
+        out.push_str(&String::from_utf8_lossy(&rewrite_spans(
+            raw.as_bytes(),
+            &local,
+        )));
+    }
+    out.push(']');
+    out
+}
+
+/// Replace every blob ref of a stored item list with its data URL.
+async fn inline_blobs(st: &AppState, items_json: &str) -> Vec<u8> {
+    let buf = items_json.as_bytes();
+    let mut spans: Vec<(usize, usize, &str)> = Vec::new();
+    let mut shas: Vec<&str> = Vec::new();
+    for m in memchr::memmem::find_iter(buf, BLOB_PREFIX.as_bytes()) {
+        let start = m + BLOB_PREFIX.len();
+        let end = start
+            + buf[start..]
+                .iter()
+                .position(|&c| !c.is_ascii_hexdigit())
+                .unwrap_or(buf.len() - start);
+        if end > start {
+            spans.push((m, end - m, &items_json[start..end]));
+            shas.push(&items_json[start..end]);
+        }
+    }
+    if spans.is_empty() {
+        return buf.to_vec();
+    }
+    let loaded = st.blobs.load_many(&shas).await;
+    let replaced: Vec<(usize, usize, &str)> = spans
+        .iter()
+        .map(|(o, l, sha)| (*o, *l, loaded.get(*sha).map(|s| s.as_str()).unwrap_or(*sha)))
+        .collect();
+    rewrite_spans(buf, &replaced)
+}
+
+fn is_message(ty: Option<&str>) -> bool {
+    matches!(ty, None | Some("") | Some("message"))
+}
+
+/// Borrowed string value; `None` when the JSON string carries escapes.
+fn str_borrowed<'a>(raw: &'a RawValue) -> Option<&'a str> {
+    serde_json::from_str(raw.get()).ok()
+}
+
+/// String value, borrowed when possible (escaped strings are unescaped into
+/// an owned `Cow` instead of being rejected).
+fn str_of<'a>(raw: &'a RawValue) -> Option<Cow<'a, str>> {
+    let s = raw.get();
+    match serde_json::from_str::<&str>(s) {
+        Ok(v) => Some(Cow::Borrowed(v)),
+        Err(_) => serde_json::from_str::<Cow<'a, str>>(s).ok(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Translation: Responses request -> chat/completions
+// ---------------------------------------------------------------------------
+
+fn build_messages<'b>(
+    instructions: Option<&'b str>,
+    items: &[&'b RawValue],
+    tail_text: Option<&'b str>,
+    imgs: &mut VecDeque<Resolved<'b>>,
+) -> Vec<ChatMsg<'b>> {
+    let mut out = Vec::with_capacity(items.len() + 2);
+    if let Some(s) = instructions {
+        if !s.trim().is_empty() {
+            out.push(ChatMsg {
+                role: Cow::Borrowed("system"),
+                content: Some(Content::Text(Cow::Borrowed(s))),
+                tool_calls: None,
+                tool_call_id: None,
+            });
+        }
+    }
     let mut i = 0;
     while i < items.len() {
-        let it = &items[i];
-        let ty = it.get("type").and_then(|t| t.as_str()).unwrap_or("");
-        match ty {
-            "message" | "" => {
-                let role = match it.get("role").and_then(|r| r.as_str()).unwrap_or("user") {
-                    // `developer` is the Responses-API spelling of system.
-                    "developer" => "system",
-                    r => r,
+        let Ok(it) = serde_json::from_str::<ItemHead<'b>>(items[i].get()) else {
+            i += 1;
+            continue;
+        };
+        match it.ty.as_deref() {
+            Some("function_call") => {
+                let (calls, next) = collect_calls(items, i);
+                if !calls.is_empty() {
+                    out.push(ChatMsg {
+                        role: Cow::Borrowed("assistant"),
+                        content: Some(Content::Text(Cow::Borrowed(""))),
+                        tool_calls: Some(calls),
+                        tool_call_id: None,
+                    });
+                }
+                i = next;
+            }
+            Some("function_call_output") => {
+                let call_id = it.call_id.unwrap_or(Cow::Borrowed(""));
+                let content = match it.output {
+                    Some(raw) => str_of(raw).unwrap_or_else(|| Cow::Borrowed(raw.get())),
+                    None => Cow::Borrowed(""),
                 };
-                if role == "assistant" {
+                out.push(ChatMsg {
+                    role: Cow::Borrowed("tool"),
+                    content: Some(Content::Text(content)),
+                    tool_calls: None,
+                    tool_call_id: Some(call_id),
+                });
+                i += 1;
+            }
+            ty if is_message(ty) => {
+                // `developer` is the Responses-API spelling of system.
+                let role = match it.role {
+                    Some(r) if r == "developer" => Cow::Borrowed("system"),
+                    Some(r) => r,
+                    None => Cow::Borrowed("user"),
+                };
+                if role.as_ref() == "assistant" {
                     // Chat wants text and tool calls on one assistant message.
                     let (calls, next) = collect_calls(items, i + 1);
-                    let content = content_to_chat(it.get("content"))
-                        .unwrap_or_else(|| Value::String(String::new()));
-                    let mut msg = json!({ "role": "assistant", "content": content });
-                    if !calls.is_empty() {
-                        msg["tool_calls"] = json!(calls);
-                    }
-                    out.push(msg);
+                    let content = content_to_chat(it.content, imgs)
+                        .unwrap_or_else(|| Content::Text(Cow::Borrowed("")));
+                    out.push(ChatMsg {
+                        role: Cow::Borrowed("assistant"),
+                        content: Some(content),
+                        tool_calls: if calls.is_empty() { None } else { Some(calls) },
+                        tool_call_id: None,
+                    });
                     i = next;
-                } else if let Some(c) = content_to_chat(it.get("content")) {
-                    out.push(json!({ "role": role, "content": c }));
+                } else if let Some(c) = content_to_chat(it.content, imgs) {
+                    out.push(ChatMsg {
+                        role,
+                        content: Some(c),
+                        tool_calls: None,
+                        tool_call_id: None,
+                    });
                     i += 1;
                 } else {
                     i += 1;
                 }
-            }
-            "function_call" => {
-                let (calls, next) = collect_calls(items, i);
-                if !calls.is_empty() {
-                    out.push(json!({ "role": "assistant", "content": "", "tool_calls": calls }));
-                }
-                i = next;
-            }
-            "function_call_output" => {
-                let call_id = it.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
-                let content = match it.get("output") {
-                    Some(Value::String(s)) => s.clone(),
-                    Some(v) => v.to_string(),
-                    None => String::new(),
-                };
-                out.push(json!({
-                    "role": "tool", "tool_call_id": call_id, "content": content
-                }));
-                i += 1;
             }
             // `reasoning`, `item_reference`, files, ... have no chat
             // equivalent and are dropped.
             _ => i += 1,
         }
     }
+    // `input` given as a plain string is one user turn appended at the end.
+    if let Some(t) = tail_text {
+        out.push(ChatMsg {
+            role: Cow::Borrowed("user"),
+            content: Some(Content::Text(Cow::Borrowed(t))),
+            tool_calls: None,
+            tool_call_id: None,
+        });
+    }
     out
 }
 
 /// Collect a run of `function_call` items starting at `start`.
-fn collect_calls(items: &[Value], mut i: usize) -> (Vec<Value>, usize) {
+fn collect_calls<'b>(items: &[&'b RawValue], mut i: usize) -> (Vec<ChatCall<'b>>, usize) {
     let mut calls = Vec::new();
-    while i < items.len() && items[i].get("type").and_then(|t| t.as_str()) == Some("function_call")
-    {
-        let it = &items[i];
-        let call_id = it.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
-        let name = it.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        let args = match it.get("arguments") {
-            Some(Value::String(s)) => s.clone(),
-            Some(v) => v.to_string(),
-            None => "{}".to_string(),
+    while i < items.len() {
+        let Ok(it) = serde_json::from_str::<ItemHead<'b>>(items[i].get()) else {
+            break;
         };
-        calls.push(json!({
-            "id": call_id, "type": "function",
-            "function": { "name": name, "arguments": args }
-        }));
+        if it.ty.as_deref() != Some("function_call") {
+            break;
+        }
+        let arguments = match it.arguments {
+            Some(raw) => str_of(raw).unwrap_or_else(|| Cow::Borrowed(raw.get())),
+            None => Cow::Borrowed("{}"),
+        };
+        calls.push(ChatCall {
+            id: it.call_id.unwrap_or(Cow::Borrowed("")),
+            ty: "function",
+            function: ChatCallFn {
+                name: it.name.unwrap_or(Cow::Borrowed("")),
+                arguments,
+            },
+        });
         i += 1;
     }
     (calls, i)
@@ -1086,32 +1689,53 @@ fn collect_calls(items: &[Value], mut i: usize) -> (Vec<Value>, usize) {
 
 /// Item content parts -> chat `content`. All-text collapses to a plain string
 /// (widest upstream compatibility); anything with an image stays an array.
-fn content_to_chat(c: Option<&Value>) -> Option<Value> {
-    match c? {
-        Value::String(s) => Some(Value::String(s.clone())),
-        Value::Array(parts) => {
-            let mut out: Vec<Value> = Vec::new();
+fn content_to_chat<'b>(
+    c: Option<&'b RawValue>,
+    imgs: &mut VecDeque<Resolved<'b>>,
+) -> Option<Content<'b>> {
+    let raw = c?;
+    let s = raw.get();
+    match s.as_bytes().first()? {
+        b'"' => serde_json::from_str::<&str>(s)
+            .ok()
+            .map(|t| Content::Text(Cow::Borrowed(t))),
+        b'[' => {
+            let parts: Vec<PartHead<'b>> = serde_json::from_str(s).ok()?;
+            let mut out: Vec<Part<'b>> = Vec::with_capacity(parts.len());
             let mut has_non_text = false;
             for p in parts {
-                match p.get("type").and_then(|t| t.as_str()).unwrap_or("") {
-                    "input_text" | "output_text" | "text" | "summary_text" => {
-                        if let Some(t) = p.get("text").and_then(|t| t.as_str()) {
-                            out.push(json!({ "type": "text", "text": t }));
+                match p.ty.as_deref() {
+                    Some("input_text") | Some("output_text") | Some("text")
+                    | Some("summary_text") => {
+                        if let Some(raw) = p.text {
+                            out.push(Part::Text {
+                                ty: "text",
+                                text: RawOrStr::Raw(raw),
+                            });
                         }
                     }
-                    "refusal" => {
-                        if let Some(t) = p.get("refusal").and_then(|t| t.as_str()) {
-                            out.push(json!({ "type": "text", "text": t }));
+                    Some("refusal") => {
+                        if let Some(raw) = p.refusal {
+                            out.push(Part::Text {
+                                ty: "text",
+                                text: RawOrStr::Raw(raw),
+                            });
                         }
                     }
-                    "input_image" => {
-                        if let Some(url) = p.get("image_url").and_then(|u| u.as_str()) {
+                    Some("input_image") => {
+                        if let Some(raw) = p.image_url {
                             has_non_text = true;
-                            let mut iu = json!({ "url": url });
-                            if let Some(d) = p.get("detail").and_then(|d| d.as_str()) {
-                                iu["detail"] = json!(d);
-                            }
-                            out.push(json!({ "type": "image_url", "image_url": iu }));
+                            let url = match imgs.pop_front() {
+                                Some(Resolved::Text(t)) => RawOrStr::Text(t),
+                                _ => RawOrStr::Raw(raw),
+                            };
+                            out.push(Part::Image {
+                                ty: "image_url",
+                                image_url: ImageUrl {
+                                    url,
+                                    detail: p.detail,
+                                },
+                            });
                         }
                     }
                     _ => {}
@@ -1121,64 +1745,71 @@ fn content_to_chat(c: Option<&Value>) -> Option<Value> {
                 return None;
             }
             if has_non_text {
-                Some(Value::Array(out))
+                Some(Content::Parts(out))
             } else {
-                let mut s = String::new();
+                let mut text = String::new();
                 for p in &out {
-                    if let Some(t) = p.get("text").and_then(|t| t.as_str()) {
-                        s.push_str(t);
+                    if let Part::Text { text: t, .. } = p {
+                        match t {
+                            RawOrStr::Raw(raw) => {
+                                if let Ok(s) = serde_json::from_str::<&str>(raw.get()) {
+                                    text.push_str(s);
+                                }
+                            }
+                            RawOrStr::Text(c) => text.push_str(c),
+                        }
                     }
                 }
-                Some(Value::String(s))
+                Some(Content::Text(Cow::Owned(text)))
             }
         }
         _ => None,
     }
 }
 
-fn translate_tools(tools: Option<&Value>) -> Vec<Value> {
-    let mut out = Vec::new();
-    let Some(arr) = tools.and_then(|t| t.as_array()) else {
-        return out;
+fn translate_tools<'a>(tools: Option<&'a RawValue>) -> Vec<ChatTool<'a>> {
+    let Some(raw) = tools else { return Vec::new() };
+    let Ok(arr) = serde_json::from_str::<Vec<ToolHead<'a>>>(raw.get()) else {
+        return Vec::new();
     };
-    for tool in arr {
+    let mut out = Vec::with_capacity(arr.len());
+    for t in arr {
         // Only `function` tools have a chat/completions equivalent; hosted
         // tools (web_search, file_search, ...) are silently dropped.
-        if tool.get("type").and_then(|t| t.as_str()) != Some("function") {
+        if t.ty.as_deref() != Some("function") {
             continue;
         }
-        let Some(name) = tool
-            .get("name")
-            .and_then(|n| n.as_str())
-            .filter(|n| !n.is_empty())
-        else {
+        let Some(name) = t.name.filter(|n| !n.is_empty()) else {
             continue;
         };
-        let mut f = json!({ "name": name });
-        if let Some(d) = tool.get("description").filter(|d| !d.is_null()) {
-            f["description"] = d.clone();
-        }
-        if let Some(p) = tool.get("parameters").filter(|p| !p.is_null()) {
-            f["parameters"] = p.clone();
-        }
-        if let Some(s) = tool.get("strict").filter(|s| !s.is_null()) {
-            f["strict"] = s.clone();
-        }
-        out.push(json!({ "type": "function", "function": f }));
+        out.push(ChatTool {
+            ty: "function",
+            function: ChatToolFn {
+                name,
+                description: t.description.and_then(str_of),
+                parameters: t.parameters.filter(|p| p.get() != "null"),
+                strict: t.strict,
+            },
+        });
     }
     out
 }
 
-fn translate_tool_choice(tc: Option<&Value>) -> Option<Value> {
-    match tc? {
-        Value::String(s) => Some(Value::String(s.clone())),
-        Value::Object(_) => {
-            let ty = tc?.get("type").and_then(|t| t.as_str()).unwrap_or("");
-            match ty {
-                "function" => tc
-                    .and_then(|t| t.get("name"))
-                    .map(|n| json!({ "type": "function", "function": { "name": n } })),
-                "allowed_tools" | "auto" => Some(json!("auto")),
+fn translate_tool_choice<'a>(tc: Option<&'a RawValue>) -> Option<Tc<'a>> {
+    let raw = tc?;
+    let s = raw.get();
+    match s.as_bytes().first()? {
+        b'"' => serde_json::from_str::<&str>(s).ok().map(Tc::Mode),
+        b'{' => {
+            let Ok(head) = serde_json::from_str::<ItemHead<'a>>(s) else {
+                return None;
+            };
+            match head.ty.as_deref() {
+                Some("function") => head.name.map(|name| Tc::Fn {
+                    ty: "function",
+                    function: TcFn { name },
+                }),
+                Some("allowed_tools") | Some("auto") => Some(Tc::Mode("auto")),
                 _ => None,
             }
         }
@@ -1186,18 +1817,36 @@ fn translate_tool_choice(tc: Option<&Value>) -> Option<Value> {
     }
 }
 
-fn translate_text_format(text: Option<&Value>) -> Option<Value> {
-    let f = text?.get("format")?;
-    match f.get("type").and_then(|t| t.as_str())? {
-        "json_schema" => Some(json!({
-            "type": "json_schema",
-            "json_schema": {
-                "name": f.get("name").cloned().unwrap_or_else(|| json!("response")),
-                "schema": f.get("schema").cloned().unwrap_or_else(|| json!({ "type": "object" })),
-                "strict": f.get("strict").cloned().unwrap_or_else(|| json!(false)),
-            }
-        })),
-        "json_object" => Some(json!({ "type": "json_object" })),
+fn translate_text_format<'a>(text: Option<&'a RawValue>) -> Option<Rf<'a>> {
+    let f = text?.get();
+    #[derive(Deserialize)]
+    struct Fmt<'a> {
+        #[serde(borrow, default)]
+        format: Option<&'a RawValue>,
+    }
+    let fmt = serde_json::from_str::<Fmt<'a>>(f).ok()?.format?;
+    #[derive(Deserialize)]
+    struct Spec<'a> {
+        #[serde(borrow, rename = "type", default)]
+        ty: Option<Cow<'a, str>>,
+        #[serde(borrow, default)]
+        name: Option<Cow<'a, str>>,
+        #[serde(borrow, default)]
+        schema: Option<&'a RawValue>,
+        #[serde(default)]
+        strict: Option<bool>,
+    }
+    let spec = serde_json::from_str::<Spec<'a>>(fmt.get()).ok()?;
+    match spec.ty.as_deref()? {
+        "json_schema" => Some(Rf::Schema {
+            ty: "json_schema",
+            json_schema: RfSchema {
+                name: spec.name.unwrap_or(Cow::Borrowed("response")),
+                schema: spec.schema?,
+                strict: spec.strict.unwrap_or(false),
+            },
+        }),
+        "json_object" => Some(Rf::JsonObject { ty: "json_object" }),
         _ => None,
     }
 }
@@ -1274,20 +1923,23 @@ fn finish_state(finish: &str) -> (&'static str, Value) {
 
 /// Echoed request fields, stored with the response so `GET /v1/responses/{id}`
 /// and `previous_response_id` replay reconstruct the same object.
-fn req_meta(v: &Value, store: bool) -> Value {
-    let pick = |k: &str, d: Value| v.get(k).filter(|x| !x.is_null()).cloned().unwrap_or(d);
+fn req_meta(r: &Req, store: bool) -> Value {
+    let pick = |v: Option<&RawValue>, d: Value| {
+        v.and_then(|v| serde_json::from_str::<Value>(v.get()).ok())
+            .unwrap_or(d)
+    };
     json!({
-        "instructions": pick("instructions", Value::Null),
-        "max_output_tokens": pick("max_output_tokens", Value::Null),
-        "parallel_tool_calls": pick("parallel_tool_calls", json!(true)),
-        "temperature": pick("temperature", json!(1.0)),
-        "top_p": pick("top_p", json!(1.0)),
-        "text": pick("text", json!({ "format": { "type": "text" } })),
-        "tool_choice": pick("tool_choice", json!("auto")),
-        "tools": pick("tools", json!([])),
-        "truncation": pick("truncation", json!("disabled")),
-        "metadata": pick("metadata", json!({})),
-        "user": pick("user", Value::Null),
+        "instructions": r.instructions.as_deref().map(|s| json!(s)).unwrap_or(Value::Null),
+        "max_output_tokens": r.max_output_tokens.map(|n| json!(n)).unwrap_or(Value::Null),
+        "parallel_tool_calls": r.parallel_tool_calls.unwrap_or(true),
+        "temperature": r.temperature.unwrap_or(1.0),
+        "top_p": r.top_p.unwrap_or(1.0),
+        "text": pick(r.text, json!({ "format": { "type": "text" } })),
+        "tool_choice": pick(r.tool_choice, json!("auto")),
+        "tools": pick(r.tools, json!([])),
+        "truncation": r.truncation.as_deref().unwrap_or("disabled"),
+        "metadata": pick(r.metadata, json!({})),
+        "user": r.user.as_deref().map(|s| json!(s)).unwrap_or(Value::Null),
         "store": store,
     })
 }
@@ -1295,40 +1947,80 @@ fn req_meta(v: &Value, store: bool) -> Value {
 /// Slot seed = first user message text of the conversation, so a turn chained
 /// with `previous_response_id` lands on the same upstream account as turn one
 /// (and matches what `/v1/chat/completions` would compute for the same text).
-fn seed_of(items: &[Value]) -> u64 {
-    let text_of = |it: &Value| -> Option<String> {
-        if it.get("type").and_then(|t| t.as_str()) != Some("message") {
-            return None;
+fn seed_of(items: &[&RawValue], tail_text: Option<&str>) -> u64 {
+    for raw in items {
+        let Ok(it) = serde_json::from_str::<ItemHead<'_>>(raw.get()) else {
+            continue;
+        };
+        if !is_message(it.ty.as_deref()) {
+            continue;
         }
-        if it.get("role").and_then(|r| r.as_str()) != Some("user") {
-            return None;
+        if it.role.as_deref() != Some("user") {
+            continue;
         }
-        let mut s = String::new();
-        match it.get("content")? {
-            Value::String(t) => return Some(t.clone()),
-            Value::Array(parts) => {
-                for p in parts {
-                    if let Some(t) = p.get("text").and_then(|t| t.as_str()) {
-                        s.push_str(t);
-                    }
-                }
-            }
-            _ => return None,
-        }
-        Some(s)
-    };
-    for it in items {
-        if let Some(t) = text_of(it) {
-            if !t.is_empty() {
-                return crate::lb::fnv1a64(t.as_bytes());
-            }
+        let Some(text) = it.content.and_then(|c| first_text(c.get())) else {
+            continue;
+        };
+        if !text.is_empty() {
+            return crate::lb::fnv1a64(text.as_bytes());
         }
     }
-    crate::lb::fnv1a64(serde_json::to_string(items).unwrap_or_default().as_bytes())
+    if let Some(t) = tail_text.filter(|t| !t.is_empty()) {
+        return crate::lb::fnv1a64(t.as_bytes());
+    }
+    // No user text: hash the conversation head, which is stable per session.
+    match items.first() {
+        Some(raw) => crate::lb::fnv1a64(raw.get().as_bytes()),
+        None => crate::lb::fnv1a64(b"[]"),
+    }
 }
 
-fn item_id(v: &Value) -> Option<&str> {
-    v.get("id").and_then(|i| i.as_str())
+/// Concatenated text of a `content` value (string or parts), borrowed.
+fn first_text(c: &str) -> Option<Cow<'_, str>> {
+    match c.as_bytes().first()? {
+        b'"' => serde_json::from_str::<Cow<'_, str>>(c).ok(),
+        b'[' => {
+            #[derive(Deserialize)]
+            struct P<'a> {
+                #[serde(borrow, default)]
+                text: Option<Cow<'a, str>>,
+            }
+            let parts: Vec<P<'_>> = serde_json::from_str(c).ok()?;
+            let mut out = String::new();
+            for p in parts {
+                if let Some(t) = p.text {
+                    out.push_str(&t);
+                }
+            }
+            Some(Cow::Owned(out))
+        }
+        _ => None,
+    }
+}
+
+/// Join two JSON arrays of items without re-encoding either of them.
+fn splice_items(prev: &str, new: &str) -> String {
+    let p = prev.trim();
+    let n = new.trim();
+    let p_empty = p.is_empty() || p == "[]";
+    let n_empty = n.is_empty() || n == "[]";
+    match (p_empty, n_empty) {
+        (_, true) => {
+            if p_empty {
+                "[]".to_string()
+            } else {
+                p.to_string()
+            }
+        }
+        (true, false) => n.to_string(),
+        (false, false) => {
+            let mut s = String::with_capacity(p.len() + n.len());
+            s.push_str(&p[..p.len() - 1]);
+            s.push(',');
+            s.push_str(&n[1..]);
+            s
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1385,37 +2077,74 @@ fn raw_json(status: StatusCode, text: &str) -> Response {
 mod tests {
     use super::*;
 
+    fn ser(messages: Vec<ChatMsg<'_>>) -> String {
+        let req = ChatReq {
+            model: Cow::Borrowed("m"),
+            messages,
+            stream: None,
+            stream_options: None,
+            temperature: None,
+            top_p: None,
+            max_tokens: None,
+            parallel_tool_calls: None,
+            user: None,
+            tools: None,
+            tool_choice: None,
+            response_format: None,
+        };
+        serde_json::to_string(&req).unwrap()
+    }
+
+    fn body_of(m: Vec<ChatMsg<'_>>) -> Vec<ChatMsg<'_>> {
+        m
+    }
+
+    /// Translate a whole request body and return the outgoing chat payload.
+    fn chat_of(body: &str) -> Value {
+        let r: Req<'_> = serde_json::from_str(body).unwrap();
+        let input = r.input.as_ref().unwrap();
+        let tail = match input {
+            Input::Text(t) => Some(t.as_ref()),
+            Input::Items(_) => None,
+        };
+        let mut q = VecDeque::new();
+        let msgs = build_messages(r.instructions.as_deref(), input.items(), tail, &mut q);
+        serde_json::from_str(&ser(msgs)).unwrap()
+    }
+
     #[test]
     fn string_input_becomes_user_message() {
-        let items = normalize_input(Some(&json!("hello")));
-        assert_eq!(items.len(), 1);
-        let msgs = items_to_messages(&items);
-        assert_eq!(msgs, vec![json!({ "role": "user", "content": "hello" })]);
+        let chat = chat_of(r#"{"model":"m","input":"hello"}"#);
+        assert_eq!(chat["messages"][0]["role"], "user");
+        assert_eq!(chat["messages"][0]["content"], "hello");
     }
 
     #[test]
     fn instructions_become_system_message() {
-        let items = normalize_input(Some(&json!("hi")));
-        let msgs = build_messages(Some(&json!("be terse")), &items);
-        assert_eq!(msgs[0], json!({ "role": "system", "content": "be terse" }));
-        assert_eq!(msgs[1], json!({ "role": "user", "content": "hi" }));
+        let chat = chat_of(r#"{"model":"m","instructions":"be terse","input":"hi"}"#);
+        assert_eq!(chat["messages"][0]["role"], "system");
+        assert_eq!(chat["messages"][0]["content"], "be terse");
+        assert_eq!(chat["messages"][1]["role"], "user");
     }
 
     #[test]
     fn assistant_text_and_calls_merge_into_one_message() {
-        let items = vec![
-            json!({"type":"message","role":"user","content":[{"type":"input_text","text":"weather?"}]}),
-            json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"checking"}]}),
-            json!({"type":"function_call","call_id":"call_1","name":"get_weather","arguments":"{\"city\":\"x\"}"}),
-            json!({"type":"function_call_output","call_id":"call_1","output":"sunny"}),
-            json!({"type":"message","role":"user","content":[{"type":"input_text","text":"thanks"}]}),
-        ];
-        let msgs = items_to_messages(&items);
-        assert_eq!(msgs.len(), 4, "{msgs:?}");
+        let chat = chat_of(
+            r#"{"model":"m","input":[
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"weather?"}]},
+                {"type":"message","role":"assistant","content":[{"type":"output_text","text":"checking"}]},
+                {"type":"function_call","call_id":"call_1","name":"get_weather","arguments":"{\"city\":\"x\"}"},
+                {"type":"function_call_output","call_id":"call_1","output":"sunny"},
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"thanks"}]}
+            ]}"#,
+        );
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 4, "{chat}");
         assert_eq!(msgs[0]["role"], "user");
         assert_eq!(msgs[1]["role"], "assistant");
         assert_eq!(msgs[1]["content"], "checking");
         assert_eq!(msgs[1]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(msgs[1]["tool_calls"][0]["function"]["name"], "get_weather");
         assert_eq!(
             msgs[1]["tool_calls"][0]["function"]["arguments"],
             "{\"city\":\"x\"}"
@@ -1428,19 +2157,21 @@ mod tests {
 
     #[test]
     fn developer_role_maps_to_system() {
-        let items = vec![json!({"type":"message","role":"developer","content":"rules"})];
-        let msgs = items_to_messages(&items);
-        assert_eq!(msgs[0]["role"], "system");
+        let chat = chat_of(
+            r#"{"model":"m","input":[{"type":"message","role":"developer","content":"rules"}]}"#,
+        );
+        assert_eq!(chat["messages"][0]["role"], "system");
     }
 
     #[test]
     fn image_content_stays_array() {
-        let items = vec![json!({"type":"message","role":"user","content":[
-            {"type":"input_text","text":"what is this"},
-            {"type":"input_image","image_url":"https://x/y.png","detail":"low"}
-        ]})];
-        let msgs = items_to_messages(&items);
-        let c = msgs[0]["content"].as_array().expect("array content");
+        let chat = chat_of(
+            r#"{"model":"m","input":[{"type":"message","role":"user","content":[
+                {"type":"input_text","text":"what is this"},
+                {"type":"input_image","image_url":"https://x/y.png","detail":"low"}
+            ]}]}"#,
+        );
+        let c = chat["messages"][0]["content"].as_array().unwrap();
         assert_eq!(c[0]["text"], "what is this");
         assert_eq!(c[1]["type"], "image_url");
         assert_eq!(c[1]["image_url"]["url"], "https://x/y.png");
@@ -1449,42 +2180,61 @@ mod tests {
 
     #[test]
     fn text_only_parts_collapse_to_string() {
-        let items = vec![json!({"type":"message","role":"user","content":[
-            {"type":"input_text","text":"a"},{"type":"input_text","text":"b"}
-        ]})];
-        let msgs = items_to_messages(&items);
-        assert_eq!(msgs[0]["content"], "ab");
+        let chat = chat_of(
+            r#"{"model":"m","input":[{"type":"message","role":"user","content":[
+                {"type":"input_text","text":"a"},{"type":"input_text","text":"b"}
+            ]}]}"#,
+        );
+        assert_eq!(chat["messages"][0]["content"], "ab");
     }
 
     #[test]
     fn function_tools_translate_and_hosted_tools_drop() {
-        let tools = json!([
+        let body = r#"{"model":"m","input":"hi","tools":[
             {"type":"function","name":"f","description":"d","parameters":{"type":"object"},"strict":true},
             {"type":"web_search_preview"}
-        ]);
-        let out = translate_tools(Some(&tools));
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0]["function"]["name"], "f");
-        assert_eq!(out[0]["function"]["strict"], true);
-        assert_eq!(out[0]["function"]["parameters"]["type"], "object");
+        ]}"#;
+        let r: Req<'_> = serde_json::from_str(body).unwrap();
+        let tools = translate_tools(r.tools);
+        assert_eq!(tools.len(), 1);
+        let j = serde_json::to_value(&tools[0]).unwrap();
+        assert_eq!(j["function"]["name"], "f");
+        assert_eq!(j["function"]["strict"], true);
+        assert_eq!(j["function"]["parameters"]["type"], "object");
     }
 
     #[test]
     fn tool_choice_shapes() {
+        let raw: &RawValue = serde_json::from_str(r#""auto""#).unwrap();
         assert_eq!(
-            translate_tool_choice(Some(&json!("auto"))),
-            Some(json!("auto"))
+            serde_json::to_value(translate_tool_choice(Some(raw)).unwrap()).unwrap(),
+            json!("auto")
         );
+        let raw: &RawValue = serde_json::from_str(r#"{"type":"function","name":"f"}"#).unwrap();
         assert_eq!(
-            translate_tool_choice(Some(&json!({"type":"function","name":"f"}))),
-            Some(json!({"type":"function","function":{"name":"f"}}))
+            serde_json::to_value(translate_tool_choice(Some(raw)).unwrap()).unwrap(),
+            json!({"type":"function","function":{"name":"f"}})
         );
+        let raw: &RawValue =
+            serde_json::from_str(r#"{"type":"allowed_tools","mode":"auto","tools":[]}"#).unwrap();
         assert_eq!(
-            translate_tool_choice(Some(
-                &json!({"type":"allowed_tools","mode":"auto","tools":[]})
-            )),
-            Some(json!("auto"))
+            serde_json::to_value(translate_tool_choice(Some(raw)).unwrap()).unwrap(),
+            json!("auto")
         );
+    }
+
+    #[test]
+    fn text_format_translates() {
+        let raw: &RawValue = serde_json::from_str(
+            r#"{"format":{"type":"json_schema","name":"s","schema":{"type":"object"},"strict":true}}"#,
+        )
+        .unwrap();
+        let rf = serde_json::to_value(translate_text_format(Some(raw)).unwrap()).unwrap();
+        assert_eq!(rf["type"], "json_schema");
+        assert_eq!(rf["json_schema"]["name"], "s");
+        assert_eq!(rf["json_schema"]["strict"], true);
+        let raw: &RawValue = serde_json::from_str(r#"{"format":{"type":"text"}}"#).unwrap();
+        assert!(translate_text_format(Some(raw)).is_none());
     }
 
     #[test]
@@ -1518,22 +2268,13 @@ mod tests {
 
     #[test]
     fn seed_is_first_user_text() {
-        let a = vec![
-            json!({"type":"message","role":"user","content":[{"type":"input_text","text":"first"}]}),
-            json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}),
-            json!({"type":"message","role":"user","content":[{"type":"input_text","text":"second"}]}),
-        ];
-        assert_eq!(seed_of(&a), crate::lb::fnv1a64(b"first"));
-    }
-
-    #[test]
-    fn text_format_translates() {
-        let t = json!({"format":{"type":"json_schema","name":"s","schema":{"type":"object"},"strict":true}});
-        let rf = translate_text_format(Some(&t)).unwrap();
-        assert_eq!(rf["type"], "json_schema");
-        assert_eq!(rf["json_schema"]["name"], "s");
-        assert_eq!(rf["json_schema"]["strict"], true);
-        assert!(translate_text_format(Some(&json!({"format":{"type":"text"}}))).is_none());
+        let body = r#"[
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"first"}]},
+            {"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]},
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"second"}]}
+        ]"#;
+        let items: Vec<&RawValue> = serde_json::from_str(body).unwrap();
+        assert_eq!(seed_of(&items, None), crate::lb::fnv1a64(b"first"));
     }
 
     #[test]
@@ -1565,5 +2306,165 @@ mod tests {
         assert_eq!(j["output_text"], "hi");
         assert_eq!(j["parallel_tool_calls"], true);
         assert_eq!(j["tool_choice"], "auto");
+    }
+
+    #[test]
+    fn splice_items_edges() {
+        assert_eq!(splice_items("[]", "[]"), "[]");
+        assert_eq!(splice_items("[]", r#"[{"a":1}]"#), r#"[{"a":1}]"#);
+        assert_eq!(splice_items(r#"[{"a":1}]"#, "[]"), r#"[{"a":1}]"#);
+        assert_eq!(
+            splice_items(r#"[{"a":1}]"#, r#"[{"b":2},{"c":3}]"#),
+            r#"[{"a":1},{"b":2},{"c":3}]"#
+        );
+    }
+
+    #[test]
+    fn rewrite_spans_substitutes_exact_ranges() {
+        let buf = br#"[{"u":"data:image/png;base64,AAAA"},{"u":"x"}]"#;
+        let needle = b"data:image/png;base64,AAAA";
+        let off = buf.windows(needle.len()).position(|w| w == needle).unwrap();
+        let out = rewrite_spans(buf, &[(off, needle.len(), "agnesproxy://blob/ab12")]);
+        let s = String::from_utf8(out).unwrap();
+        assert_eq!(s, r#"[{"u":"agnesproxy://blob/ab12"},{"u":"x"}]"#);
+        // Unchanged when there is nothing to replace.
+        assert_eq!(rewrite_spans(buf, &[]), buf.to_vec());
+    }
+
+    /// `cargo test --release bench_ -- --ignored --nocapture`
+    #[ignore]
+    #[test]
+    fn bench_big_image_translation() {
+        let img = "Q".repeat(8 << 20);
+        let body = format!(
+            r#"{{"model":"m","input":[{{"type":"message","role":"user","content":[
+                {{"type":"input_text","text":"look"}},
+                {{"type":"input_image","image_url":"data:image/png;base64,{img}"}}
+            ]}}]}}"#
+        );
+        // Old path: full Value tree, deep clone of history, re-serialise.
+        let t = Instant::now();
+        let v: Value = serde_json::from_slice(body.as_bytes()).unwrap();
+        let value_parse = t.elapsed();
+        let t = Instant::now();
+        let v2 = v.clone();
+        let history_clone = t.elapsed();
+        let t = Instant::now();
+        let old_out = serde_json::to_vec(&v2).unwrap();
+        let reserialise = t.elapsed();
+        // New path: borrowed parse, translate, one write.
+        let t = Instant::now();
+        let r: Req<'_> = serde_json::from_str(&body).unwrap();
+        let borrowed_parse = t.elapsed();
+        let t = Instant::now();
+        let input = r.input.as_ref().unwrap();
+        let mut q = VecDeque::new();
+        let msgs = build_messages(None, input.items(), None, &mut q);
+        let out = ser(body_of(msgs));
+        let translate = t.elapsed();
+        println!(
+            "8 MiB image body (debug build):
+  Value parse {value_parse:?} + clone {history_clone:?} + reserialise {reserialise:?} = {:?}
+  borrowed parse {borrowed_parse:?} + translate+write {translate:?} = {:?}",
+            value_parse + history_clone + reserialise,
+            borrowed_parse + translate
+        );
+        assert!(old_out.len() > 0 && out.len() >= img.len());
+
+        // Turn N of the same conversation: history keeps a blob ref, the
+        // payload is fetched from the blob store instead of being re-encoded
+        // into (and out of) the stored item list.
+        let hist = format!(
+            r#"{{"model":"m","input":[{{"type":"message","role":"user","content":[{{"type":"input_text","text":"look"}},{{"type":"input_image","image_url":"agnesproxy://blob/{sha}"}}]}},{{"type":"message","role":"assistant","content":[{{"type":"output_text","text":"a cat"}}]}}]}}"#,
+            sha = "a".repeat(64)
+        );
+        let blob = format!("data:image/png;base64,{img}");
+        let t = Instant::now();
+        let r: Req<'_> = serde_json::from_str(&hist).unwrap();
+        let mut q = VecDeque::new();
+        q.push_back(Resolved::Text(Cow::Borrowed(blob.as_str())));
+        let msgs = build_messages(None, r.input.as_ref().unwrap().items(), None, &mut q);
+        let out2 = ser(msgs);
+        let turn_n = t.elapsed();
+        println!(
+            "  turn N (deduped history {} B): parse+translate+write {:?}, stored list {} B",
+            hist.len(),
+            turn_n,
+            hist.len()
+        );
+        assert!(out2.len() >= img.len());
+    }
+
+    #[test]
+    fn big_body_is_translated_without_duplicating_images() {
+        // 8 MiB of base64: the translation must keep it intact, exactly once.
+        let img = "Q".repeat(8 * 1024 * 1024);
+        let body = format!(
+            r#"{{"model":"m","input":[{{"type":"message","role":"user","content":[
+                {{"type":"input_text","text":"look"}},
+                {{"type":"input_image","image_url":"data:image/png;base64,{img}"}}
+            ]}}]}}"#
+        );
+        let r: Req<'_> = serde_json::from_str(&body).unwrap();
+        let input = r.input.as_ref().unwrap();
+        let mut q = VecDeque::new();
+        let msgs = build_messages(None, input.items(), None, &mut q);
+        let out = ser(msgs);
+        assert!(out.len() >= img.len(), "image bytes must survive");
+        assert!(out.contains(&img), "image payload must be intact");
+        assert_eq!(out.matches("data:image/png;base64,").count(), 1);
+    }
+    #[test]
+    fn inline_image_is_verbatim_and_history_refs_resolve() {
+        // Inline payload of the current request: emitted byte-for-byte.
+        let body = r#"{"model":"m","input":[{"type":"message","role":"user","content":[
+            {"type":"input_image","image_url":"data:image/png;base64,AAAA"}]}]}"#;
+        let r: Req<'_> = serde_json::from_str(body).unwrap();
+        let mut q = VecDeque::new();
+        q.push_back(Resolved::Raw);
+        let msgs = build_messages(None, r.input.as_ref().unwrap().items(), None, &mut q);
+        let chat: Value = serde_json::from_str(&ser(msgs)).unwrap();
+        assert_eq!(
+            chat["messages"][0]["content"][0]["image_url"]["url"],
+            "data:image/png;base64,AAAA"
+        );
+
+        // History keeps a blob ref: the chat request must carry the payload,
+        // never the ref itself.
+        let body = r#"{"model":"m","input":[{"type":"message","role":"user","content":[
+            {"type":"input_image","image_url":"agnesproxy://blob/ab12"}]}]}"#;
+        let r: Req<'_> = serde_json::from_str(body).unwrap();
+        let mut q = VecDeque::new();
+        q.push_back(Resolved::Text(Cow::Borrowed("data:image/png;base64,BBBB")));
+        let msgs = build_messages(None, r.input.as_ref().unwrap().items(), None, &mut q);
+        let chat: Value = serde_json::from_str(&ser(msgs)).unwrap();
+        assert_eq!(
+            chat["messages"][0]["content"][0]["image_url"]["url"],
+            "data:image/png;base64,BBBB"
+        );
+    }
+
+    #[test]
+    fn rewrite_items_replaces_only_the_payload() {
+        let body = br#"{"model":"m","input":[
+            {"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]},
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"keep"}]}
+        ]}"#;
+        let r: Req<'_> = serde_json::from_str(std::str::from_utf8(body).unwrap()).unwrap();
+        let items = r.input.as_ref().unwrap().items().to_vec();
+        let needle = "data:image/png;base64,AAAA";
+        let off = body
+            .windows(needle.len())
+            .position(|w| w == needle.as_bytes())
+            .unwrap();
+        let out = rewrite_items(
+            body,
+            &items,
+            &[(off, needle.len(), "agnesproxy://blob/cafe")],
+        );
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v[0]["content"][0]["image_url"], "agnesproxy://blob/cafe");
+        assert_eq!(v[1]["content"][0]["text"], "keep");
+        assert!(!out.contains("data:image/png"));
     }
 }

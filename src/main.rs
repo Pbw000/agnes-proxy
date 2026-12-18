@@ -3,11 +3,13 @@
 
 mod admin;
 mod auth_web;
+mod blobs;
 mod bloom;
 mod config;
 mod crypto;
 mod ipguard;
 mod lb;
+mod peek;
 mod proxy;
 mod responses;
 mod sse;
@@ -44,6 +46,11 @@ async fn main() -> Result<(), String> {
         cfg.history_ttl_secs,
     )?;
     let history_cache_size = cfg.history_cache_size;
+    let blobs = Arc::new(blobs::BlobStore::new(
+        std::path::PathBuf::from(&cfg.data_dir).join("blobs"),
+        cfg.blob_cache_bytes,
+    )?);
+    blobs.gc(Duration::from_secs(cfg.history_ttl_secs.max(0) as u64));
 
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
@@ -66,6 +73,7 @@ async fn main() -> Result<(), String> {
         started_at: state::now_secs(),
         video_slots: Arc::new(Mutex::new(HashMap::new())),
         resp_cache: Arc::new(Mutex::new(responses::RespCache::new(history_cache_size))),
+        blobs,
         admin: Arc::new(state::AdminAccount {
             username: RwLock::new(String::new()),
             pw_tag: RwLock::new(String::new()),

@@ -45,6 +45,9 @@ pub struct Config {
     /// In-memory LRU-ish cache size for `previous_response_id` lookups.
     #[serde(default = "d_hist_cache")]
     pub history_cache_size: usize,
+    /// Byte budget for the in-memory image-blob cache.
+    #[serde(default = "d_blob_cache")]
+    pub blob_cache_bytes: usize,
     #[serde(default)]
     pub slots: Vec<SlotCfg>,
 }
@@ -85,6 +88,9 @@ fn d_hist_ttl() -> i64 {
 fn d_hist_cache() -> usize {
     4096
 }
+fn d_blob_cache() -> usize {
+    64 << 20
+}
 
 impl Config {
     pub fn load() -> anyhow_like::Result<Self> {
@@ -112,6 +118,7 @@ impl Config {
                 history_keep_rows: d_hist_keep(),
                 history_ttl_secs: d_hist_ttl(),
                 history_cache_size: d_hist_cache(),
+                blob_cache_bytes: d_blob_cache(),
                 slots: Vec::new(),
             }
         };
@@ -144,6 +151,11 @@ impl Config {
         if let Ok(v) = std::env::var("AGNES_PROXY_HISTORY_TTL") {
             if let Ok(n) = v.parse() {
                 cfg.history_ttl_secs = n;
+            }
+        }
+        if let Ok(v) = std::env::var("AGNES_PROXY_BLOB_CACHE") {
+            if let Ok(n) = v.parse() {
+                cfg.blob_cache_bytes = n;
             }
         }
         if let Ok(v) = std::env::var("AGNES_PROXY_HISTORY_CACHE") {

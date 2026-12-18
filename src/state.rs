@@ -315,6 +315,9 @@ pub struct AppState {
     /// Hot cache for `/v1/responses` `previous_response_id` lookups; the
     /// SQLite table behind it is the durable copy.
     pub resp_cache: Arc<Mutex<crate::responses::RespCache>>,
+    /// Content-addressed store for inline image payloads referenced by stored
+    /// conversations (`agnesproxy://blob/<sha>`).
+    pub blobs: Arc<crate::blobs::BlobStore>,
     pub admin: Arc<AdminAccount>,
     /// Per-IP brute-force guard (Bloom prefilter + exact tables).
     pub ipguard: Arc<IpGuard>,
