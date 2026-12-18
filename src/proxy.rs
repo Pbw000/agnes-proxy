@@ -45,10 +45,20 @@ pub async fn proxy(State(st): State<AppState>, req: Request) -> Response {
         .map(|q| format!("?{q}"))
         .unwrap_or_default();
 
-    // ---- local key auth -------------------------------------------------
+    // ---- local key auth + per-key RPM cap -------------------------------
     let Some(user) = authenticate(&st, req.headers()) else {
         return json_err(401, "invalid proxy api key");
     };
+    if let Err(wait) = user.rpm.check(user.rpm_limit) {
+        let mut resp = json_err(
+            429,
+            &format!("local key rpm limit exceeded ({} rpm)", user.rpm_limit),
+        );
+        if let Ok(v) = HeaderValue::from_str(&wait.to_string()) {
+            resp.headers_mut().insert("retry-after", v);
+        }
+        return resp;
+    }
 
     // ---- body -----------------------------------------------------------
     let (parts, body) = req.into_parts();
@@ -95,14 +105,7 @@ pub async fn proxy(State(st): State<AppState>, req: Request) -> Response {
     let mut last_status = 503u16;
 
     for attempt in 0..max_tries {
-        let picked = pinned
-            .as_ref()
-            .and_then(|n| st.slot_by_name(n))
-            .filter(|s| s.is_available())
-            .map(|s| (s, 0usize))
-            .or_else(|| lb::pick(&st.slots, seed));
-
-        let Some((slot, probe)) = picked else {
+        let Some((slot, probe)) = pick_slot(&st, pinned.as_deref(), seed) else {
             last_err = "all slots unavailable (exhausted / invalid / cooling)".into();
             last_status = 503;
             break;
@@ -218,6 +221,24 @@ pub async fn proxy(State(st): State<AppState>, req: Request) -> Response {
         &last_err,
     );
     json_err(last_status, &last_err)
+}
+
+/// Slot selection runs in a synchronous helper so the read guard never spans
+/// an await (parking_lot guards are not `Send`).
+fn pick_slot(
+    st: &AppState,
+    pinned: Option<&str>,
+    seed: u64,
+) -> Option<(std::sync::Arc<crate::state::Slot>, usize)> {
+    let ring = st.slots.read();
+    if let Some(name) = pinned {
+        if let Some(s) = ring.iter().find(|s| s.name == name) {
+            if s.is_available() {
+                return Some((s.clone(), 0));
+            }
+        }
+    }
+    lb::pick(&ring, seed)
 }
 
 /// Upstream quirk: "用户额度不足" comes back as **403** with
@@ -370,7 +391,7 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn authenticate(st: &AppState, headers: &HeaderMap) -> Option<crate::state::User> {
+fn authenticate(st: &AppState, headers: &HeaderMap) -> Option<std::sync::Arc<crate::state::User>> {
     let raw = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())

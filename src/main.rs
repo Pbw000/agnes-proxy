@@ -2,7 +2,9 @@
 //! prompt-hash slot balancing.
 
 mod admin;
+mod auth_web;
 mod config;
+mod crypto;
 mod lb;
 mod proxy;
 mod state;
@@ -10,6 +12,9 @@ mod store;
 
 use axum::Router;
 use axum::routing::{any, get};
+use parking_lot::{Mutex, RwLock};
+use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
@@ -24,19 +29,8 @@ async fn main() -> Result<(), String> {
         .init();
 
     let cfg = config::Config::load()?;
+    let crypto = Arc::new(crypto::Crypto::load(&cfg.data_dir)?);
     let store = store::Store::open(&cfg.db_path, cfg.log_keep_rows)?;
-
-    let slots: Vec<Arc<state::Slot>> = cfg
-        .slots
-        .iter()
-        .map(|s| {
-            Arc::new(state::Slot::new(
-                s.name.clone(),
-                s.key.clone(),
-                cfg.slot_max_inflight,
-            ))
-        })
-        .collect();
 
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
@@ -50,15 +44,35 @@ async fn main() -> Result<(), String> {
 
     let st = state::AppState {
         cfg: Arc::new(cfg),
-        slots: Arc::new(slots),
+        crypto,
+        slots: Arc::new(RwLock::new(Vec::new())),
         client,
         store: store.clone(),
-        users: Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new())),
+        users: Arc::new(RwLock::new(HashMap::new())),
         log_tx,
         started_at: state::now_secs(),
-        video_slots: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+        video_slots: Arc::new(Mutex::new(HashMap::new())),
+        admin: Arc::new(state::AdminAccount {
+            username: RwLock::new(String::new()),
+            pw_tag: RwLock::new(String::new()),
+            fails: Mutex::new(HashMap::new()),
+        }),
     };
+
+    auth_web::ensure_admin(&st)?;
     st.reload_users()?;
+    let imported = st.seed_slots_from_config()?;
+    if imported == 0 {
+        st.reload_slots()?;
+    } else {
+        tracing::info!(
+            count = imported,
+            "imported config slots into encrypted store"
+        );
+    }
+    if st.slots.read().is_empty() {
+        tracing::warn!("no upstream slots configured — add them in the console");
+    }
 
     // Batched log writer — keeps the hot path free of SQLite calls.
     {
@@ -88,10 +102,11 @@ async fn main() -> Result<(), String> {
         });
     }
 
-    let admin_api = admin::api_router().route_layer(axum::middleware::from_fn_with_state(
+    let protected = admin::api_router().route_layer(axum::middleware::from_fn_with_state(
         st.clone(),
-        admin::require_admin,
+        auth_web::require_admin,
     ));
+    let admin_routes = admin::public_router().merge(protected);
 
     let app = Router::new()
         // Upstream surface, pure pass-through.
@@ -102,7 +117,7 @@ async fn main() -> Result<(), String> {
         // Console.
         .route("/", get(admin::index))
         .route("/assets/{file}", get(admin::assets))
-        .nest("/admin/api", admin_api)
+        .nest("/admin/api", admin_routes)
         .with_state(st.clone());
 
     let listener = tokio::net::TcpListener::bind(&st.cfg.listen)
@@ -111,13 +126,16 @@ async fn main() -> Result<(), String> {
     tracing::info!(
         listen = %st.cfg.listen,
         upstream = %st.cfg.upstream,
-        slots = st.slots.len(),
+        slots = st.slots.read().len(),
         "agnes-proxy up"
     );
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(|e| e.to_string())
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .map_err(|e| e.to_string())
 }
 
 async fn shutdown_signal() {

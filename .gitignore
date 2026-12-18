@@ -4,3 +4,4 @@ config.toml.bak
 *.db
 *.db-shm
 *.db-wal
+data/

@@ -1,21 +1,76 @@
 const $ = (s) => document.querySelector(s);
-let token = localStorage.getItem("agnes_admin_token") || "";
-$("#token").value = token;
-
-const hdr = () => ({ "x-admin-token": token, "content-type": "application/json" });
+const show = (id, on) => $(id).classList.toggle("hidden", !on);
 
 async function api(path, opts = {}) {
-  const r = await fetch("/admin/api" + path, { ...opts, headers: hdr() });
-  if (!r.ok) throw new Error((await r.text()).slice(0, 300));
-  return r.json();
+  const r = await fetch("/admin/api" + path, {
+    credentials: "same-origin",
+    headers: { "content-type": "application/json" },
+    ...opts,
+  });
+  if (r.status === 401) {
+    enterLogin();
+    throw new Error("login required");
+  }
+  const text = await r.text();
+  let data = {};
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    data = { error: text };
+  }
+  if (!r.ok) throw new Error(data.error || text || r.status);
+  return data;
 }
 
-function setConn(ok) {
-  const el = $("#conn");
-  el.textContent = ok ? "已连接" : "未连接";
-  el.className = "pill " + (ok ? "on" : "off");
+function enterLogin() {
+  show("#login", true);
+  show("#console", false);
 }
 
+function enterConsole(user) {
+  show("#login", false);
+  show("#console", true);
+  $("#whoami").textContent = user || "admin";
+  refresh();
+}
+
+/* ---------------- login ---------------- */
+$("#login-form").onsubmit = async (e) => {
+  e.preventDefault();
+  $("#l-msg").textContent = "";
+  try {
+    const r = await api("/login", {
+      method: "POST",
+      body: JSON.stringify({ username: $("#l-user").value.trim(), password: $("#l-pass").value }),
+    });
+    $("#l-pass").value = "";
+    enterConsole(r.user);
+  } catch (err) {
+    $("#l-msg").textContent = err.message;
+  }
+};
+
+$("#btn-logout").onclick = async () => {
+  try {
+    await api("/logout", { method: "POST" });
+  } catch {}
+  enterLogin();
+};
+
+$("#btn-pass").onclick = async () => {
+  const old = prompt("当前密码");
+  if (!old) return;
+  const nw = prompt("新密码（至少 8 位）");
+  if (!nw) return;
+  try {
+    await api("/password", { method: "POST", body: JSON.stringify({ old, new: nw }) });
+    alert("密码已更新");
+  } catch (e) {
+    alert(e.message);
+  }
+};
+
+/* ---------------- helpers ---------------- */
 function cell(tr, text, cls) {
   const td = document.createElement("td");
   td.textContent = text == null ? "" : String(text);
@@ -24,52 +79,82 @@ function cell(tr, text, cls) {
   return td;
 }
 
+function btn(label, fn, cls) {
+  const b = document.createElement("button");
+  b.textContent = label;
+  if (cls) b.className = cls;
+  b.onclick = fn;
+  return b;
+}
+
 function fmtTs(sec) {
   if (!sec) return "-";
-  const d = new Date(sec * 1000);
-  return d.toLocaleTimeString("zh-CN", { hour12: false });
+  return new Date(sec * 1000).toLocaleString("zh-CN", { hour12: false });
 }
 
 function fmtUptime(s) {
-  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+  const d = Math.floor(s / 86400),
+    h = Math.floor((s % 86400) / 3600),
+    m = Math.floor((s % 3600) / 60);
   return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m ${s % 60}s`;
 }
 
+async function testSlot(id, name) {
+  const r = await api(`/slots/${id}/test`, { method: "POST" });
+  alert(
+    `${name}: ${r.ok ? "OK" : "FAIL"}\nHTTP ${r.status}  ${r.latency_ms}ms  模型 ${r.models}\n${r.detail || ""}`,
+  );
+  refresh();
+}
+
+/* ---------------- render ---------------- */
 async function refresh() {
   try {
     const o = await api("/overview");
-    setConn(true);
     $("#uptime").textContent = fmtUptime(o.uptime_secs);
-    $("#slotcount").textContent = o.slots.length;
+    $("#slotcount").textContent = `${o.slots_available}/${o.slots_total}`;
     $("#usercount").textContent = o.users;
-    $("#upstream").textContent = o.config.upstream;
+    $("#reqstat").textContent = `${o.requests_ok} / ${o.requests_fail}`;
 
+    const s = await api("/slots");
     const tb = $("#slots tbody");
     tb.replaceChildren();
-    for (const s of o.slots) {
+    for (const x of s.slots) {
       const tr = document.createElement("tr");
-      cell(tr, s.name);
-      cell(tr, s.tail);
-      cell(tr, s.status, s.status);
-      cell(tr, s.cooldown_remaining ? s.cooldown_remaining + "s" : "-");
-      cell(tr, s.consecutive_429);
-      cell(tr, s.ok);
-      cell(tr, s.fail);
-      cell(tr, s.probe_hits);
-      cell(tr, s.last_status || "-");
-      cell(tr, s.last_error || "", s.last_error ? "err" : "");
+      cell(tr, x.id);
+      cell(tr, x.name);
+      cell(tr, x.key_tail);
+      cell(tr, x.enabled ? "是" : "否", x.enabled ? "" : "err");
+      cell(tr, x.status, x.status);
+      cell(tr, x.cooldown_remaining ? x.cooldown_remaining + "s" : "-");
+      cell(tr, x.ok);
+      cell(tr, x.fail);
+      cell(tr, x.probe_hits);
+      cell(tr, x.last_error || "", x.last_error ? "err" : "");
+      cell(tr, x.note);
       const td = document.createElement("td");
-      const b = document.createElement("button");
-      b.textContent = "复位";
-      b.onclick = async () => {
-        try {
-          await api(`/slots/${encodeURIComponent(s.name)}/reset`, { method: "POST" });
+      td.append(
+        btn("测试", () => testSlot(x.id, x.name)),
+        btn("复位", async () => {
+          await api(`/slots/${x.id}/reset`, { method: "POST" });
           refresh();
-        } catch (e) {
-          alert(e.message);
-        }
-      };
-      td.appendChild(b);
+        }),
+        btn("换Key", async () => {
+          const k = prompt(`输入 ${x.name} 的新上游 Key`);
+          if (!k) return;
+          await api(`/slots/${x.id}`, { method: "PATCH", body: JSON.stringify({ key: k }) });
+          refresh();
+        }),
+        btn("禁用/启用", async () => {
+          await api(`/slots/${x.id}`, { method: "PATCH", body: JSON.stringify({ enabled: !x.enabled }) });
+          refresh();
+        }),
+        btn("删除", async () => {
+          if (!confirm(`删除槽位 ${x.name}？`)) return;
+          await api(`/slots/${x.id}`, { method: "DELETE" });
+          refresh();
+        }),
+      );
       tr.appendChild(td);
       tb.appendChild(tr);
     }
@@ -82,25 +167,41 @@ async function refresh() {
       cell(tr, x.id);
       cell(tr, x.name);
       cell(tr, x.key_prefix);
-      cell(tr, x.enabled ? "是" : "否", x.enabled ? "healthy" : "exhausted");
+      cell(tr, x.enabled ? "是" : "否", x.enabled ? "" : "err");
+      const rpmTd = document.createElement("td");
+      const inp = document.createElement("input");
+      inp.type = "number";
+      inp.min = "0";
+      inp.value = x.rpm_limit;
+      inp.style.width = "90px";
+      const save = btn("保存", async () => {
+        await api(`/users/${x.id}`, {
+          method: "PATCH",
+          body: JSON.stringify({ rpm_limit: Number(inp.value) || 0 }),
+        });
+        refresh();
+      });
+      rpmTd.append(inp, save);
+      tr.appendChild(rpmTd);
+      cell(tr, x.rpm_used);
       cell(tr, fmtTs(x.created_at));
       cell(tr, x.note);
       const td = document.createElement("td");
-      const del = document.createElement("button");
-      del.textContent = "删除";
-      del.onclick = async () => {
-        if (!confirm(`删除用户 ${x.name}？其 Key 将立即失效`)) return;
-        await api(`/users/${x.id}`, { method: "DELETE" });
-        refresh();
-      };
-      const tog = document.createElement("button");
-      tog.textContent = x.enabled ? "禁用" : "启用";
-      tog.style.marginLeft = "6px";
-      tog.onclick = async () => {
-        await api(`/users/${x.id}`, { method: "PATCH", body: JSON.stringify({ enabled: !x.enabled }) });
-        refresh();
-      };
-      td.append(del, tog);
+      td.append(
+        btn("测试", async () => {
+          const r = await api(`/users/${x.id}/test`, { method: "POST" });
+          alert(`${x.name}: ${r.ok ? "启用中" : "已禁用"}\nRPM 限制 ${r.rpm_limit}，本分钟 ${r.rpm_used}`);
+        }),
+        btn("禁用/启用", async () => {
+          await api(`/users/${x.id}`, { method: "PATCH", body: JSON.stringify({ enabled: !x.enabled }) });
+          refresh();
+        }),
+        btn("删除", async () => {
+          if (!confirm(`删除 Key ${x.name}？该 Key 立即失效`)) return;
+          await api(`/users/${x.id}`, { method: "DELETE" });
+          refresh();
+        }),
+      );
       tr.appendChild(td);
       ub.appendChild(tr);
     }
@@ -122,28 +223,65 @@ async function refresh() {
       lb.appendChild(tr);
     }
   } catch (e) {
-    setConn(false);
+    if (e.message !== "login required") console.warn(e);
   }
 }
 
-$("#save-token").onclick = () => {
-  token = $("#token").value.trim();
-  localStorage.setItem("agnes_admin_token", token);
-  refresh();
-};
-
-$("#adduser").onclick = async () => {
-  const name = $("#newuser").value.trim();
-  if (!name) return;
+/* ---------------- actions ---------------- */
+$("#btn-add-slot").onclick = async () => {
+  const name = $("#s-name").value.trim();
+  const key = $("#s-key").value.trim();
+  if (!name || !key) return alert("名称和 Key 必填");
   try {
-    const r = await api("/users", { method: "POST", body: JSON.stringify({ name }) });
-    $("#newkey").textContent = r.key;
-    $("#newuser").value = "";
+    await api("/slots", {
+      method: "POST",
+      body: JSON.stringify({ name, key, note: $("#s-note").value.trim() }),
+    });
+    $("#s-name").value = $("#s-key").value = $("#s-note").value = "";
     refresh();
   } catch (e) {
     alert(e.message);
   }
 };
 
-if (token) refresh();
-setInterval(() => token && refresh(), 3000);
+$("#btn-test-all").onclick = async () => {
+  const r = await api("/slots/test-all", { method: "POST" });
+  const lines = r.results.map(
+    (x) => `${x.name}: ${x.result.ok ? "OK" : "FAIL"} HTTP ${x.result.status} ${x.result.latency_ms}ms`,
+  );
+  alert(lines.join("\n") || "没有槽位");
+  refresh();
+};
+
+$("#btn-add-user").onclick = async () => {
+  const name = $("#u-name").value.trim();
+  if (!name) return;
+  try {
+    const r = await api("/users", {
+      method: "POST",
+      body: JSON.stringify({
+        name,
+        note: $("#u-note").value.trim(),
+        rpm_limit: Number($("#u-rpm").value) || 0,
+      }),
+    });
+    $("#newkey").textContent = r.key;
+    $("#u-name").value = $("#u-note").value = "";
+    refresh();
+  } catch (e) {
+    alert(e.message);
+  }
+};
+
+/* ---------------- boot ---------------- */
+(async () => {
+  try {
+    const me = await api("/me");
+    enterConsole(me.user);
+  } catch {
+    enterLogin();
+  }
+})();
+setInterval(() => {
+  if (!$("#console").classList.contains("hidden")) refresh();
+}, 3000);

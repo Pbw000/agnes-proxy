@@ -7,56 +7,90 @@
 <link rel="stylesheet" href="/assets/style.css">
 </head>
 <body>
-<header>
-  <h1>⚡ AgnesProxy</h1>
-  <div class="right">
-    <input id="token" type="password" placeholder="admin token" autocomplete="off">
-    <button id="save-token">连接</button>
-    <span id="conn" class="pill">未连接</span>
-  </div>
-</header>
 
-<main>
-  <section class="cards">
-    <div class="card"><label>运行时长</label><b id="uptime">-</b></div>
-    <div class="card"><label>槽位</label><b id="slotcount">-</b></div>
-    <div class="card"><label>本地 Key 用户</label><b id="usercount">-</b></div>
-    <div class="card"><label>上游</label><b id="upstream">-</b></div>
-  </section>
+<!-- login -->
+<section id="login" class="login hidden">
+  <form id="login-form">
+    <h1>⚡ AgnesProxy</h1>
+    <p class="hint">管理员登录</p>
+    <input id="l-user" placeholder="用户名" value="admin" autocomplete="username">
+    <input id="l-pass" type="password" placeholder="密码" autocomplete="current-password">
+    <button type="submit">登录</button>
+    <p id="l-msg" class="err"></p>
+  </form>
+</section>
 
-  <section>
-    <h2>槽位 (Agnes API Keys)</h2>
-    <table id="slots">
-      <thead><tr>
-        <th>名称</th><th>Key</th><th>状态</th><th>冷却</th><th>连续429</th>
-        <th>成功</th><th>失败</th><th>探测命中</th><th>最后状态</th><th>最后错误</th><th></th>
-      </tr></thead>
-      <tbody></tbody>
-    </table>
-    <p class="hint">状态：healthy / cooling(429 指数退避) / exhausted(402 额度耗尽，需手动复位或充值) / invalid(401 Key 失效)。</p>
-  </section>
-
-  <section>
-    <h2>本地 Key 用户</h2>
-    <div class="row">
-      <input id="newuser" placeholder="用户名称，例如 team-a">
-      <button id="adduser">生成 Key</button>
-      <span id="newkey" class="keyout"></span>
+<!-- console -->
+<section id="console" class="hidden">
+  <header>
+    <h1>⚡ AgnesProxy</h1>
+    <div class="right">
+      <span id="whoami" class="pill"></span>
+      <button id="btn-pass">改密码</button>
+      <button id="btn-logout">退出</button>
     </div>
-    <table id="users">
-      <thead><tr><th>ID</th><th>名称</th><th>Key 前缀</th><th>启用</th><th>创建时间</th><th>备注</th><th></th></tr></thead>
-      <tbody></tbody>
-    </table>
-  </section>
+  </header>
 
-  <section>
-    <h2>请求日志（最近 100 条，latency = 响应头 TTFB）</h2>
-    <table id="logs">
-      <thead><tr><th>时间</th><th>用户</th><th>路径</th><th>模型</th><th>槽位</th><th>探测</th><th>状态</th><th>ms</th><th>错误</th></tr></thead>
-      <tbody></tbody>
-    </table>
-  </section>
-</main>
+  <main>
+    <section class="cards">
+      <div class="card"><label>运行时长</label><b id="uptime">-</b></div>
+      <div class="card"><label>可用槽位</label><b id="slotcount">-</b></div>
+      <div class="card"><label>网关 Key</label><b id="usercount">-</b></div>
+      <div class="card"><label>成功 / 失败</label><b id="reqstat">-</b></div>
+    </section>
+
+    <section>
+      <div class="row between">
+        <h2>上游密钥（加密存储）</h2>
+        <button id="btn-test-all">全部测试</button>
+      </div>
+      <div class="row">
+        <input id="s-name" placeholder="名称，例如 acct-a">
+        <input id="s-key" placeholder="sk-..." class="wide">
+        <input id="s-note" placeholder="备注">
+        <button id="btn-add-slot">添加</button>
+      </div>
+      <table id="slots">
+        <thead><tr>
+          <th>ID</th><th>名称</th><th>Key</th><th>启用</th><th>状态</th><th>冷却</th>
+          <th>成功</th><th>失败</th><th>探测</th><th>最后错误</th><th>备注</th><th>操作</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+      <p class="hint">状态：healthy / cooling(429 指数退避) / exhausted(额度耗尽，粘滞) / invalid(Key 失效)。密钥以 ChaCha20-Poly1305 加密存库，明文只在内存。</p>
+    </section>
+
+    <section>
+      <div class="row between">
+        <h2>网关 Key（每 Key 独立 RPM）</h2>
+      </div>
+      <div class="row">
+        <input id="u-name" placeholder="名称，例如 team-a">
+        <input id="u-rpm" type="number" min="0" placeholder="RPM (0=不限)" value="0">
+        <input id="u-note" placeholder="备注">
+        <button id="btn-add-user">生成 Key</button>
+        <span id="newkey" class="keyout"></span>
+      </div>
+      <table id="users">
+        <thead><tr>
+          <th>ID</th><th>名称</th><th>Key 前缀</th><th>启用</th><th>RPM 限制</th>
+          <th>本分钟用量</th><th>创建时间</th><th>备注</th><th>操作</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+      <p class="hint">RPM 为固定 60 秒窗口；超限返回 429 + Retry-After。0 表示不限。</p>
+    </section>
+
+    <section>
+      <h2>请求日志（最近 100 条，latency = 响应头 TTFB）</h2>
+      <table id="logs">
+        <thead><tr><th>时间</th><th>Key</th><th>路径</th><th>模型</th><th>槽位</th><th>探测</th><th>状态</th><th>ms</th><th>错误</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </section>
+  </main>
+</section>
+
 <script src="/assets/app.js"></script>
 </body>
 </html>

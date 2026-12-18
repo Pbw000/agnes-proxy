@@ -28,6 +28,8 @@ pub struct Config {
     pub log_keep_rows: i64,
     #[serde(default = "d_db")]
     pub db_path: String,
+    #[serde(default = "d_data_dir")]
+    pub data_dir: String,
     #[serde(default)]
     pub slots: Vec<SlotCfg>,
 }
@@ -50,6 +52,9 @@ fn d_log_keep() -> i64 {
 fn d_db() -> String {
     "agnes_proxy.db".into()
 }
+fn d_data_dir() -> String {
+    "data".into()
+}
 
 impl Config {
     pub fn load() -> anyhow_like::Result<Self> {
@@ -71,6 +76,7 @@ impl Config {
                 max_body_bytes: d_max_body(),
                 log_keep_rows: d_log_keep(),
                 db_path: d_db(),
+                data_dir: d_data_dir(),
                 slots: Vec::new(),
             }
         };
@@ -86,6 +92,9 @@ impl Config {
         }
         if let Ok(v) = std::env::var("AGNES_PROXY_DB") {
             cfg.db_path = v;
+        }
+        if let Ok(v) = std::env::var("AGNES_PROXY_DATA_DIR") {
+            cfg.data_dir = v;
         }
         // AGNES_PROXY_SLOTS="sk-a,sk-b,sk-c" (env wins over file)
         if let Ok(v) = std::env::var("AGNES_PROXY_SLOTS") {

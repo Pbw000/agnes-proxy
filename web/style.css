@@ -29,3 +29,15 @@ tbody tr:hover{background:#1b1f26}
 .keyout{color:var(--ok);user-select:all}
 .hint{color:var(--mut);font-size:12px;margin:6px 0 0}
 .err{color:var(--err)}
+
+.hidden{display:none!important}
+.login{display:flex;min-height:100vh;align-items:center;justify-content:center}
+.login form{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:26px 28px;display:flex;flex-direction:column;gap:10px;min-width:320px}
+.login h1{margin:0 0 2px;font-size:18px}
+.login input,.login button{padding:8px 10px}
+.login button{background:#1b2a3f;border-color:#2c4a6e}
+.row.between{justify-content:space-between;align-items:center}
+.row.between h2{margin:22px 0 8px}
+input.wide{flex:1;min-width:260px}
+td button{padding:3px 7px;font-size:12px;margin-right:4px}
+td input[type=number]{background:#12151a;border:1px solid var(--line);color:var(--fg);border-radius:4px;padding:3px 6px}

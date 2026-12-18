@@ -6,10 +6,12 @@ license = "MIT OR Apache-2.0"
 description = "Low-latency multi-tenant proxy for Agnes AI (chat / image / video) with deterministic slot-hash load balancing"
 
 [dependencies]
-axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio", "json", "query"] }
+llm_auth = { path = "vendor/llm_auth" }
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio", "json", "query", "macros"] }
 bytes = "1"
 hex = "0.4"
 parking_lot = "0.12"
+rand = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

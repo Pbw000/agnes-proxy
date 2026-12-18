@@ -3,8 +3,13 @@
 
 listen = "0.0.0.0:8090"
 
-# Token for the /admin web console and /admin/api/*. Change this.
+# Initial admin password for the web console (user: admin). On first start it is
+# stored as a keyed HMAC tag; change it in the console afterwards.
+# It also still works as an `x-admin-token` header for scripts.
 admin_token = "change-me-please"
+
+# Directory for master.key (AEAD key that encrypts the upstream slots).
+data_dir = "data"
 
 # Upstream Agnes API (no trailing slash)
 upstream = "https://api.agnes-ai.cn"
@@ -26,8 +31,9 @@ max_body_bytes = 134217728
 log_keep_rows = 20000
 
 # ---------------------------------------------------------------------------
-# Slots = upstream Agnes API keys. Quota is per *account*, so each key should
-# come from a distinct account. `name` is only for the UI.
+# Slots = upstream Agnes API keys. These are imported into the encrypted
+# database on first start only; afterwards manage them in the console.
+# Quota is per *account*, so each key should come from a distinct account.
 # ---------------------------------------------------------------------------
 [[slots]]
 name = "acct-a"

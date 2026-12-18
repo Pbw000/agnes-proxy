@@ -21,6 +21,18 @@ pub struct UserRow {
     pub enabled: bool,
     pub created_at: i64,
     pub note: String,
+    /// 0 = unlimited
+    pub rpm_limit: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct SlotRow {
+    pub id: i64,
+    pub name: String,
+    pub key_enc: String,
+    pub enabled: bool,
+    pub created_at: i64,
+    pub note: String,
 }
 
 #[derive(Debug, Clone)]
@@ -67,9 +79,27 @@ impl Store {
                 err TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_log_ts ON request_log(ts DESC);
+            CREATE TABLE IF NOT EXISTS slots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                key_enc TEXT NOT NULL,
+                key_tail TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL,
+                note TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS settings (
+                k TEXT PRIMARY KEY,
+                v TEXT NOT NULL
+            );
             "#,
         )
         .map_err(|e| e.to_string())?;
+        // Migration for databases created before the RPM cap existed.
+        let _ = conn.execute(
+            "ALTER TABLE users ADD COLUMN rpm_limit INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         Ok(Arc::new(Self {
             conn: Mutex::new(conn),
             keep_rows: keep_rows.max(1000),
@@ -83,12 +113,13 @@ impl Store {
         key: &str,
         key_hash: &str,
         note: &str,
+        rpm_limit: u32,
     ) -> Result<i64, String> {
         let prefix: String = key.chars().take(14).collect();
         let conn = self.conn.lock();
         conn.execute(
-            "INSERT INTO users(name, key_prefix, key_hash, enabled, created_at, note) VALUES (?1, ?2, ?3, 1, ?4, ?5)",
-            params![name, format!("{prefix}…"), key_hash, crate::state::now_secs() as i64, note],
+            "INSERT INTO users(name, key_prefix, key_hash, enabled, created_at, note, rpm_limit) VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6)",
+            params![name, format!("{prefix}…"), key_hash, crate::state::now_secs() as i64, note, rpm_limit],
         )
         .map_err(|e| e.to_string())?;
         Ok(conn.last_insert_rowid())
@@ -97,7 +128,7 @@ impl Store {
     pub fn list_users(&self) -> Result<Vec<UserRow>, String> {
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare("SELECT id, name, key_prefix, key_hash, enabled, created_at, note FROM users ORDER BY id")
+            .prepare("SELECT id, name, key_prefix, key_hash, enabled, created_at, note, rpm_limit FROM users ORDER BY id")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
@@ -109,6 +140,7 @@ impl Store {
                     enabled: r.get::<_, i64>(4)? != 0,
                     created_at: r.get(5)?,
                     note: r.get(6)?,
+                    rpm_limit: r.get::<_, i64>(7)? as u32,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -120,6 +152,28 @@ impl Store {
         self.conn
             .lock()
             .execute("DELETE FROM users WHERE id = ?1", params![id])
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn set_user_note(&self, id: i64, note: &str) -> Result<(), String> {
+        self.conn
+            .lock()
+            .execute(
+                "UPDATE users SET note = ?1 WHERE id = ?2",
+                params![note, id],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn set_user_rpm(&self, id: i64, rpm_limit: u32) -> Result<(), String> {
+        self.conn
+            .lock()
+            .execute(
+                "UPDATE users SET rpm_limit = ?1 WHERE id = ?2",
+                params![rpm_limit, id],
+            )
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
@@ -173,6 +227,126 @@ impl Store {
             );
         }
         Ok(())
+    }
+
+    // ---- settings -----------------------------------------------------
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>, String> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare("SELECT v FROM settings WHERE k = ?1")
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query(params![key]).map_err(|e| e.to_string())?;
+        match rows.next().map_err(|e| e.to_string())? {
+            Some(r) => Ok(Some(r.get::<_, String>(0).map_err(|e| e.to_string())?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<(), String> {
+        self.conn
+            .lock()
+            .execute(
+                "INSERT INTO settings(k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                params![key, value],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    // ---- upstream slots ------------------------------------------------
+    pub fn list_slots(&self) -> Result<Vec<SlotRow>, String> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare("SELECT id, name, key_enc, enabled, created_at, note FROM slots ORDER BY id")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(SlotRow {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    key_enc: r.get(2)?,
+                    enabled: r.get::<_, i64>(3)? != 0,
+                    created_at: r.get(4)?,
+                    note: r.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn insert_slot(
+        &self,
+        name: &str,
+        key_enc: &str,
+        key_tail: &str,
+        enabled: bool,
+        note: &str,
+    ) -> Result<i64, String> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO slots(name, key_enc, key_tail, enabled, created_at, note) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![name, key_enc, key_tail, enabled as i64, crate::state::now_secs() as i64, note],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn update_slot(
+        &self,
+        id: i64,
+        name: Option<&str>,
+        key_enc: Option<&str>,
+        key_tail: Option<&str>,
+        enabled: Option<bool>,
+        note: Option<&str>,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock();
+        if let Some(n) = name {
+            conn.execute("UPDATE slots SET name = ?1 WHERE id = ?2", params![n, id])
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(k) = key_enc {
+            conn.execute(
+                "UPDATE slots SET key_enc = ?1 WHERE id = ?2",
+                params![k, id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        if let Some(t) = key_tail {
+            conn.execute(
+                "UPDATE slots SET key_tail = ?1 WHERE id = ?2",
+                params![t, id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        if let Some(e) = enabled {
+            conn.execute(
+                "UPDATE slots SET enabled = ?1 WHERE id = ?2",
+                params![e as i64, id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        if let Some(n) = note {
+            conn.execute("UPDATE slots SET note = ?1 WHERE id = ?2", params![n, id])
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn delete_slot(&self, id: i64) -> Result<(), String> {
+        self.conn
+            .lock()
+            .execute("DELETE FROM slots WHERE id = ?1", params![id])
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn count_slots(&self) -> Result<i64, String> {
+        self.conn
+            .lock()
+            .query_row("SELECT COUNT(*) FROM slots", [], |r| r.get(0))
+            .map_err(|e| e.to_string())
     }
 
     pub fn recent_logs(&self, limit: i64) -> Result<Vec<LogRow>, String> {

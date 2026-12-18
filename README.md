@@ -57,6 +57,42 @@ for i in 0..N:  slot[(home+i) % N] 若 available → 选中，probe=i
 
 `GET /agnesapi?video_id=...` 在上游是按**创建该任务的账户**隔离的。因此在 `POST /v1/videos` 成功时，网关会缓冲 ≤256 KiB 的 JSON 响应体，取出 `video_id` 记一条内存映射（50k 条 / 24h TTL），轮询时直接钉到同一槽位。除这一处外，响应字节完全透传。
 
+## 安全模型
+
+- **上游 Key 加密存储**：`slots.key_enc = ChaCha20-Poly1305(seal)`（vendored `llm_auth`），明文只在内存。主密钥来自 `AGNES_PROXY_MASTER_KEY`（64 hex）或首次启动自动生成的 `data/master.key` —— **丢了它，库里的 Key 全部无法解密**。
+- **管理员单账号**：无注册端点。首次启动用 `config.admin_token` 作为初始密码（用户名 `admin`），控制台内改密；密码以 HMAC-SHA256 keyed tag 存库（DB 泄露也无法离线爆破）。
+- **会话**：HS512 JWT（8h），HttpOnly + SameSite=Lax cookie；API 客户端可用 `Authorization: Bearer <jwt>`。`x-admin-token` 保留给脚本。
+- **防爆破**：按 `IP|用户名` 计失败，第 5 次锁定 300s，之后每次失败翻倍（上限 1h），失败响应固定延迟 250ms。
+- **网关 Key 独立 RPM**：固定 60 秒窗口，超限 429 + `Retry-After`，0 = 不限。
+
+## 控制台
+
+| 页面区块 | 能力 |
+|---|---|
+| 上游密钥 | 新增 / 换 Key / 启用禁用 / 删除 / 单条测试 / 全部测试 / 状态复位 |
+| 网关 Key | 生成（一次性明文）、行内改 RPM、启用禁用、删除、查看本分钟用量 |
+| 请求日志 | 最近 100 条，含槽位与探测跳数 |
+
+管理 API（除 `/login`、`/logout` 外均需会话）：
+
+```
+POST /admin/api/login          {username,password} -> JWT + cookie
+POST /admin/api/logout
+POST /admin/api/password       {old,new}
+GET  /admin/api/overview
+GET  /admin/api/slots
+POST /admin/api/slots          {name,key,note?,enabled?}
+PATCH/DELETE /admin/api/slots/{id}
+POST /admin/api/slots/{id}/test
+POST /admin/api/slots/test-all
+POST /admin/api/slots/{id}/reset
+GET  /admin/api/users
+POST /admin/api/users          {name,rpm_limit?,note?} -> 一次性明文 key
+PATCH/DELETE /admin/api/users/{id}
+POST /admin/api/users/{id}/test
+GET  /admin/api/logs?limit=100
+```
+
 ## 接口面
 
 ```
@@ -75,7 +111,7 @@ for i in 0..N:  slot[(home+i) % N] 若 available → 选中，probe=i
 ## 运行
 
 ```bash
-cp config.example.toml config.toml   # 填 admin_token + [[slots]]
+cp config.example.toml config.toml   # 填 admin_token；[[slots]] 仅首次启动时导入
 cargo run --release
 ```
 
@@ -85,7 +121,7 @@ cargo run --release
 AGNES_PROXY_ADMIN_TOKEN=xxx AGNES_PROXY_SLOTS="sk-a,sk-b,sk-c" cargo run --release
 ```
 
-首次登录控制台：打开 `http://127.0.0.1:8090/`，填 admin token，点"生成 Key"拿本地用户 Key，把 `base_url` 指向网关即可。
+首次登录控制台：打开 `http://127.0.0.1:8090/`，用户名 `admin`，密码 = `config.admin_token`。之后上游 Key 与网关 Key 全部在控制台管理，不再读 `[[slots]]`。
 
 ```bash
 curl http://127.0.0.1:8090/v1/chat/completions \
@@ -95,7 +131,8 @@ curl http://127.0.0.1:8090/v1/chat/completions \
 
 ## 已知边界
 
-- 未做每用户 RPM/配额限制（需求未含；表结构已留位）。
+- 每网关 Key 的 RPM 是固定 60s 窗口（非滑动窗口），窗口边界会有最多 2x 突发。
+- 上游 Key 的额度（Credits）无法通过 API 查询，`exhausted` 只能靠 402/403-quota 响应触发或人工复位。
 - 日志的 `latency_ms` 是 TTFB（响应头到达），流式总时长不在热路径统计。
 - 客户端 `Accept-Encoding: gzip` 原样透传，网关不解压（省 CPU）；gzip 请求体无法解析出 hash 种子，退化为整包 hash（仍确定性）。
 - 控制台无登录页（token 存 localStorage），建议仅内网/反代后面暴露。

@@ -1,0 +1,255 @@
+//! Web console authentication: a single administrator account, HS512 session
+//! JWT (via the vendored `llm_auth`), and brute-force lockout.
+
+use crate::state::{AppState, now_secs};
+use axum::Json;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use llm_auth::jwt;
+use serde::{Deserialize, Serialize};
+
+pub const SESSION_COOKIE: &str = "agnes_session";
+pub const SESSION_TTL: usize = 8 * 3600;
+
+#[derive(Serialize, Deserialize)]
+pub struct Session {
+    pub user: String,
+}
+
+pub fn issue_token(st: &AppState, user: &str) -> Result<String, String> {
+    jwt::generate_token(
+        Session {
+            user: user.to_string(),
+        },
+        st.crypto.jwt_secret(),
+        SESSION_TTL,
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub fn verify_session(st: &AppState, token: &str) -> Option<String> {
+    jwt::verify_token::<Session>(token, st.crypto.jwt_secret())
+        .ok()
+        .map(|s| s.user)
+}
+
+fn cookie_token(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get("cookie")?.to_str().ok()?;
+    for part in raw.split(';') {
+        let part = part.trim();
+        if let Some((k, v)) = part.split_once('=') {
+            if k == SESSION_COOKIE {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn bearer(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        })
+        .map(|v| v.trim().to_string())
+}
+
+/// Bootstrap the single admin account on first start. The initial password is
+/// `config.admin_token`; there is no registration endpoint by design.
+pub fn ensure_admin(st: &AppState) -> Result<(), String> {
+    let user = st
+        .store
+        .get_setting("admin_user")?
+        .unwrap_or_else(|| "admin".to_string());
+    let tag = match st.store.get_setting("admin_pw_tag")? {
+        Some(t) => t,
+        None => {
+            let t = st.crypto.admin_tag(&st.cfg.admin_token);
+            st.store.set_setting("admin_pw_tag", &t)?;
+            st.store.set_setting("admin_user", &user)?;
+            eprintln!(
+                "[auth] admin account initialised (user={user}, password=config.admin_token)"
+            );
+            t
+        }
+    };
+    *st.admin.username.write() = user;
+    *st.admin.pw_tag.write() = tag;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct LoginReq {
+    pub username: String,
+    pub password: String,
+}
+
+pub async fn login(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<LoginReq>,
+) -> Response {
+    let ip = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(|v| v.trim().to_string())
+        .unwrap_or_else(|| "direct".into());
+    let guard = format!("{ip}|{}", req.username);
+
+    let locked = st.admin.locked_for(&guard);
+    if locked > 0 {
+        return json(
+            StatusCode::TOO_MANY_REQUESTS,
+            &format!("too many failed attempts, retry in {locked}s"),
+        );
+    }
+
+    let user_ok = req.username == *st.admin.username.read();
+    let tag = st.admin.pw_tag.read().clone();
+    // Always run the tag check so a wrong username costs the same as a wrong
+    // password.
+    let pass_ok = st.crypto.verify_admin(&req.password, &tag);
+
+    if user_ok && pass_ok {
+        st.admin.succeed(&guard);
+        return match issue_token(&st, &req.username) {
+            Ok(token) => {
+                let mut resp = Json(serde_json::json!({
+                    "ok": true,
+                    "user": req.username,
+                    "token": token,
+                    "expires_in": SESSION_TTL,
+                }))
+                .into_response();
+                let cookie = format!(
+                    "{SESSION_COOKIE}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={SESSION_TTL}"
+                );
+                if let Ok(v) = HeaderValue::from_str(&cookie) {
+                    resp.headers_mut().insert("set-cookie", v);
+                }
+                resp
+            }
+            Err(e) => json(StatusCode::INTERNAL_SERVER_ERROR, &e),
+        };
+    }
+
+    // Slow the attacker down, then count the failure.
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let lock = st.admin.fail(&guard);
+    tracing::warn!(ip = %ip, user = %req.username, lock, "admin login failed");
+    if lock > 0 {
+        json(
+            StatusCode::TOO_MANY_REQUESTS,
+            &format!("too many failed attempts, locked for {lock}s"),
+        )
+    } else {
+        json(StatusCode::UNAUTHORIZED, "invalid username or password")
+    }
+}
+
+pub async fn logout() -> Response {
+    let mut resp = Json(serde_json::json!({"ok": true})).into_response();
+    resp.headers_mut().insert(
+        "set-cookie",
+        HeaderValue::from_static("agnes_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"),
+    );
+    resp
+}
+
+pub async fn me(State(st): State<AppState>) -> Response {
+    Json(serde_json::json!({
+        "user": *st.admin.username.read(),
+        "session_ttl": SESSION_TTL,
+        "admin_token_enabled": !st.cfg.admin_token.is_empty(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct PasswordReq {
+    pub old: String,
+    pub new: String,
+}
+
+pub async fn change_password(State(st): State<AppState>, Json(req): Json<PasswordReq>) -> Response {
+    let tag = st.admin.pw_tag.read().clone();
+    if !st.crypto.verify_admin(&req.old, &tag) {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        return json(StatusCode::UNAUTHORIZED, "current password is wrong");
+    }
+    if req.new.chars().count() < 8 {
+        return json(
+            StatusCode::BAD_REQUEST,
+            "new password must be at least 8 characters",
+        );
+    }
+    let new_tag = st.crypto.admin_tag(&req.new);
+    if let Err(e) = st.store.set_setting("admin_pw_tag", &new_tag) {
+        return json(StatusCode::INTERNAL_SERVER_ERROR, &e);
+    }
+    *st.admin.pw_tag.write() = new_tag;
+    match issue_token(&st, &st.admin.username.read()) {
+        Ok(token) => {
+            let mut resp = Json(serde_json::json!({"ok": true, "token": token})).into_response();
+            let cookie = format!(
+                "{SESSION_COOKIE}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={SESSION_TTL}"
+            );
+            if let Ok(v) = HeaderValue::from_str(&cookie) {
+                resp.headers_mut().insert("set-cookie", v);
+            }
+            resp
+        }
+        Err(e) => json(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+/// Gate for `/admin/api/*` and the console page.
+pub async fn require_admin(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    req: Request,
+    next: Next,
+) -> Response {
+    let token = cookie_token(&headers).or_else(|| bearer(&headers));
+    if let Some(t) = token {
+        if verify_session(&st, &t).is_some() {
+            return next.run(req).await;
+        }
+    }
+    // Legacy shared token for scripts/CI.
+    if let Some(v) = headers.get("x-admin-token").and_then(|v| v.to_str().ok()) {
+        if !st.cfg.admin_token.is_empty() && ct_eq(v.as_bytes(), st.cfg.admin_token.as_bytes()) {
+            return next.run(req).await;
+        }
+    }
+    json(StatusCode::UNAUTHORIZED, "login required")
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut d = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        d |= x ^ y;
+    }
+    d == 0
+}
+
+fn json(status: StatusCode, msg: &str) -> Response {
+    let mut resp = Json(serde_json::json!({"ok": false, "error": msg})).into_response();
+    *resp.status_mut() = status;
+    resp
+}
+
+/// Current unix time, exposed for the UI's clock skew display.
+#[allow(dead_code)]
+pub fn server_time() -> u64 {
+    now_secs()
+}
