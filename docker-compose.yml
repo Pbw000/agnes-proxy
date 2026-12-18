@@ -1,0 +1,25 @@
+services:
+  agnes-proxy:
+    build: .
+    image: agnes-proxy:latest
+    container_name: agnes-proxy
+    restart: unless-stopped
+    ports:
+      - "8090:8090"
+    environment:
+      # 控制台 admin 初始密码；必须显式提供，避免默认 change-me-please
+      AGNES_PROXY_ADMIN_TOKEN: ${AGNES_PROXY_ADMIN_TOKEN:?set AGNES_PROXY_ADMIN_TOKEN in .env}
+      # 可选：主密钥（64 hex）。不给则在 /data/master.key 自动生成，务必备份。
+      # AGNES_PROXY_MASTER_KEY: ${AGNES_PROXY_MASTER_KEY:-}
+      # 可选：首次种子，仅当槽位表为空时导入一次；之后从加密 DB 加载。
+      # AGNES_PROXY_SLOTS: ${AGNES_PROXY_SLOTS:-}
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - agnes-data:/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  agnes-data:

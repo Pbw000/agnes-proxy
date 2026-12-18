@@ -1,0 +1,16 @@
+target
+.git
+.gitignore
+*.db
+*.db-shm
+*.db-wal
+data
+config.toml
+config.toml.bak
+config.mock*.toml
+.secrets_backup.toml
+test_*.py
+README.md
+Dockerfile
+.dockerignore
+docker-compose.yml

@@ -129,6 +129,9 @@ async fn main() -> Result<(), String> {
     let app = Router::new()
         .route("/", get(admin::index))
         .route("/assets/{file}", get(admin::assets))
+        // Liveness probe for container orchestrators: outside the ban gate and
+        // outside the admin auth layer, no state, no allocation.
+        .route("/healthz", get(|| async { "ok" }))
         .merge(api)
         .with_state(st.clone());
 
@@ -151,6 +154,25 @@ async fn main() -> Result<(), String> {
 }
 
 async fn shutdown_signal() {
+    // `docker stop` sends SIGTERM; without a handler the container would sit
+    // through the 10s grace period and then get SIGKILLed mid-request.
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "sigterm handler unavailable");
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
     let _ = tokio::signal::ctrl_c().await;
     tracing::info!("shutting down");
 }

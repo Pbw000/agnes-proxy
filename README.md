@@ -140,6 +140,39 @@ curl http://127.0.0.1:8090/v1/chat/completions \
   -d '{"model":"agnes-3.0-flash","messages":[{"role":"user","content":"你好"}]}'
 ```
 
+## Docker
+
+镜像只含二进制 + `ca-certificates`，控制台前端在编译期 `include_str!` 进二进制，运行时不需要任何资源文件。
+
+```bash
+docker build -t agnes-proxy:latest .
+
+docker run -d --name agnes-proxy \
+  -p 8090:8090 \
+  -e AGNES_PROXY_ADMIN_TOKEN=请改成强密码 \
+  -v agnes-data:/data \
+  agnes-proxy:latest
+```
+
+```bash
+# 可选：显式提供主密钥（64 hex），否则首次启动自动生成 /data/master.key
+openssl rand -hex 32        # 生成后写进 -e AGNES_PROXY_MASTER_KEY=...
+```
+
+| 容器内路径 | 内容 |
+|---|---|
+| `/data/agnes_proxy.db` | SQLite（WAL）：网关 Key、加密后的上游 Key、日志 |
+| `/data/master.key` | 主密钥，`0600`，**丢了等于所有上游 Key 报废** |
+| `/data/config.toml` | 可选；不存在则用默认值 + 环境变量 |
+
+要点：
+
+- 容器以 uid 10001 非 root 运行，`/data` 具名卷自动继承权限；**bind mount 需先 `chown 10001:10001`**。
+- 镜像带 `/healthz`（不受 IP 封禁闸门与 admin 鉴权影响），`HEALTHCHECK` 直接用它；`docker stop` 走 SIGTERM → 优雅关闭。
+- 上游 Key 只入库不落配置文件；迁移机器时同时搬 `/data/agnes_proxy.db` 与 `/data/master.key`，或改用 `AGNES_PROXY_MASTER_KEY` 注入同一把密钥。
+- `docker-compose.yml` 为可选编排，`.env` 里给 `AGNES_PROXY_ADMIN_TOKEN` 即可 `docker compose up -d`。
+- 构建期可用 `--build-arg CARGO_BUILD_JOBS=2` 限制编译并发（小内存机器）。
+
 ## 已知边界
 
 - 每网关 Key 的 RPM 是固定 60s 窗口（非滑动窗口），窗口边界会有最多 2x 突发。
