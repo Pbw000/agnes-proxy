@@ -1696,9 +1696,10 @@ fn content_to_chat<'b>(
     let raw = c?;
     let s = raw.get();
     match s.as_bytes().first()? {
-        b'"' => serde_json::from_str::<&str>(s)
-            .ok()
-            .map(|t| Content::Text(Cow::Borrowed(t))),
+        // `str_of` falls back to unescaping into an owned `Cow`; borrowing
+        // alone (`from_str::<&str>`) fails on any escaped character and used
+        // to drop the whole message silently.
+        b'"' => str_of(raw).map(Content::Text),
         b'[' => {
             let parts: Vec<PartHead<'b>> = serde_json::from_str(s).ok()?;
             let mut out: Vec<Part<'b>> = Vec::with_capacity(parts.len());
@@ -1752,8 +1753,8 @@ fn content_to_chat<'b>(
                     if let Part::Text { text: t, .. } = p {
                         match t {
                             RawOrStr::Raw(raw) => {
-                                if let Ok(s) = serde_json::from_str::<&str>(raw.get()) {
-                                    text.push_str(s);
+                                if let Some(s) = str_of(raw) {
+                                    text.push_str(&s);
                                 }
                             }
                             RawOrStr::Text(c) => text.push_str(c),
@@ -2186,6 +2187,29 @@ mod tests {
             ]}]}"#,
         );
         assert_eq!(chat["messages"][0]["content"], "ab");
+    }
+
+    /// Escaped text must survive translation: borrowing alone fails on any
+    /// escape (`\"`, `\n`, ...) and used to drop the whole message.
+    #[test]
+    fn escaped_text_survives_translation() {
+        let chat = chat_of(
+            r#"{"model":"m","instructions":"s","input":[{"type":"message","role":"user","content":"say \"hi\"\nnow"}]}"#,
+        );
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2, "{chat}");
+        assert_eq!(msgs[1]["role"], "user");
+        assert_eq!(msgs[1]["content"], "say \"hi\"\nnow");
+    }
+
+    #[test]
+    fn escaped_text_parts_collapse_without_loss() {
+        let chat = chat_of(
+            r#"{"model":"m","input":[{"type":"message","role":"user","content":[
+                {"type":"input_text","text":"line \"one\""},{"type":"input_text","text":"\nline two"}
+            ]}]}"#,
+        );
+        assert_eq!(chat["messages"][0]["content"], "line \"one\"\nline two");
     }
 
     #[test]
