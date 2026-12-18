@@ -208,6 +208,8 @@ struct Req<'a> {
     #[serde(borrow, default)]
     metadata: Option<&'a RawValue>,
     #[serde(borrow, default)]
+    reasoning: Option<&'a RawValue>,
+    #[serde(borrow, default)]
     truncation: Option<Cow<'a, str>>,
     #[serde(borrow, default)]
     user: Option<Cow<'a, str>>,
@@ -293,6 +295,11 @@ struct ChatReq<'a> {
     max_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     parallel_tool_calls: Option<bool>,
+    /// `reasoning.effort` from the Responses body, forwarded verbatim as the
+    /// chat-completions `reasoning_effort` field. Without this the upstream
+    /// always answers in non-reasoning mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<Cow<'a, str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     user: Option<Cow<'a, str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -452,6 +459,42 @@ struct TextPart<'a> {
     text: &'a str,
 }
 
+/// Build the outgoing chat/completions request from a parsed Responses body.
+///
+/// Single source of truth for the field mapping: `reasoning.effort` rides
+/// along as `reasoning_effort`, and tools are only declared when at least one
+/// translates (a hosted-tool-only request must not send `tool_choice`).
+fn chat_req<'a>(
+    r: &Req<'a>,
+    model: Cow<'a, str>,
+    messages: Vec<ChatMsg<'a>>,
+    stream: bool,
+) -> ChatReq<'a> {
+    let tools = translate_tools(r.tools);
+    let has_tools = !tools.is_empty();
+    ChatReq {
+        model,
+        messages,
+        stream: stream.then_some(true),
+        stream_options: stream.then_some(StreamOpts {
+            include_usage: true,
+        }),
+        temperature: r.temperature,
+        top_p: r.top_p,
+        max_tokens: r.max_output_tokens,
+        parallel_tool_calls: r.parallel_tool_calls,
+        reasoning_effort: reasoning_effort(r.reasoning),
+        user: r.user.clone(),
+        tools: if has_tools { Some(tools) } else { None },
+        tool_choice: if has_tools {
+            translate_tool_choice(r.tool_choice)
+        } else {
+            None
+        },
+        response_format: translate_text_format(r.text),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
@@ -550,29 +593,7 @@ pub async fn create(State(st): State<AppState>, req: Request) -> Response {
         return err_json(400, "'input' has no convertible content");
     }
     let seed = seed_of(&items, tail_text);
-    let chat = ChatReq {
-        model: Cow::Borrowed(model),
-        messages,
-        stream: want_stream.then_some(true),
-        stream_options: want_stream.then_some(StreamOpts {
-            include_usage: true,
-        }),
-        temperature: r.temperature,
-        top_p: r.top_p,
-        max_tokens: r.max_output_tokens,
-        parallel_tool_calls: r.parallel_tool_calls,
-        user: r.user.clone(),
-        tools: {
-            let t = translate_tools(r.tools);
-            if t.is_empty() { None } else { Some(t) }
-        },
-        tool_choice: if translate_tools(r.tools).is_empty() {
-            None
-        } else {
-            translate_tool_choice(r.tool_choice)
-        },
-        response_format: translate_text_format(r.text),
-    };
+    let chat = chat_req(&r, Cow::Borrowed(model), messages, want_stream);
     let mut buf = Vec::with_capacity(body.len() + 4096);
     if let Err(e) = serde_json::to_writer(&mut buf, &chat) {
         return err_json(500, &format!("encode chat request: {e}"));
@@ -850,10 +871,17 @@ struct ToolState {
     index: usize,
 }
 
+struct ReasonState {
+    id: String,
+    text: String,
+    index: usize,
+}
+
 struct Streamer {
     r: Resp,
     tx: mpsc::Sender<String>,
     msg: Option<MsgState>,
+    reason: Option<ReasonState>,
     tools: Vec<ToolState>,
     finish: Option<String>,
     failure: Option<String>,
@@ -863,6 +891,44 @@ impl Streamer {
     async fn emit(&mut self, name: &str, body: Value) -> bool {
         let frame = self.r.event(name, body);
         self.tx.send(frame).await.is_ok()
+    }
+
+    /// Open the reasoning item on the first `reasoning_content` delta and
+    /// stream it as `response.reasoning_text.delta` (what Responses clients
+    /// parse into thinking tokens).
+    async fn push_reasoning(&mut self, text: &str) -> bool {
+        if self.reason.is_none() {
+            let id = gen_id("rs");
+            let index = self.r.output.len();
+            self.r.output.push(json!({
+                "type": "reasoning", "id": id, "status": "in_progress", "summary": []
+            }));
+            let item = self.r.output[index].clone();
+            if !self
+                .emit(
+                    "response.output_item.added",
+                    json!({ "output_index": index, "item": item }),
+                )
+                .await
+            {
+                return false;
+            }
+            self.reason = Some(ReasonState {
+                id,
+                text: String::new(),
+                index,
+            });
+        }
+        let r = self.reason.as_mut().expect("reason just created");
+        r.text.push_str(text);
+        let (id, index) = (r.id.clone(), r.index);
+        self.emit(
+            "response.reasoning_text.delta",
+            json!({
+                "item_id": id, "output_index": index, "content_index": 0, "delta": text
+            }),
+        )
+        .await
     }
 
     /// Open the message item on the first content delta and stream the text.
@@ -978,6 +1044,31 @@ impl Streamer {
 
     /// Close every open item, in output order, then emit the terminal event.
     async fn finish(&mut self) -> bool {
+        if let Some(r) = self.reason.take() {
+            self.r.output[r.index]["status"] = json!("completed");
+            if !self
+                .emit(
+                    "response.reasoning_text.done",
+                    json!({
+                        "item_id": r.id, "output_index": r.index,
+                        "content_index": 0, "text": r.text
+                    }),
+                )
+                .await
+            {
+                return false;
+            }
+            let item = self.r.output[r.index].clone();
+            if !self
+                .emit(
+                    "response.output_item.done",
+                    json!({ "output_index": r.index, "item": item }),
+                )
+                .await
+            {
+                return false;
+            }
+        }
         if let Some(m) = self.msg.take() {
             let text = m.text.clone();
             self.r.output[m.index]["status"] = json!("completed");
@@ -1118,6 +1209,7 @@ async fn pump(
         },
         tx,
         msg: None,
+        reason: None,
         tools: Vec::new(),
         finish: None,
         failure: None,
@@ -1161,6 +1253,17 @@ async fn pump(
             continue;
         };
         let delta = choice.get("delta").unwrap_or(&Value::Null);
+        // Thinking deltas: `reasoning_content` is the standard wire name,
+        // `reasoning` the OpenRouter spelling.
+        let thinking = delta
+            .get("reasoning_content")
+            .or_else(|| delta.get("reasoning"))
+            .and_then(|c| c.as_str());
+        if let Some(t) = thinking {
+            if !t.is_empty() && !s.push_reasoning(t).await {
+                return;
+            }
+        }
         if let Some(text) = delta.get("content").and_then(|c| c.as_str()) {
             if !text.is_empty() && !s.push_text(text).await {
                 return;
@@ -1272,7 +1375,7 @@ impl Resp {
             "output": self.output,
             "parallel_tool_calls": pick("parallel_tool_calls", json!(true)),
             "previous_response_id": self.prev_id,
-            "reasoning": { "effort": null, "summary": null },
+            "reasoning": pick("reasoning", json!({ "effort": null, "summary": null })),
             "store": pick("store", json!(true)),
             "temperature": pick("temperature", json!(1.0)),
             "text": pick("text", json!({ "format": { "type": "text" } })),
@@ -1862,6 +1965,18 @@ fn output_from_message(msg: Option<&Value>) -> (Vec<Value>, String) {
     let Some(m) = msg else {
         return (out, text);
     };
+    if let Some(thinking) = m
+        .get("reasoning_content")
+        .or_else(|| m.get("reasoning"))
+        .and_then(|r| r.as_str())
+        .filter(|r| !r.is_empty())
+    {
+        out.push(json!({
+            "type": "reasoning", "id": gen_id("rs"), "status": "completed",
+            "summary": [],
+            "content": [{ "type": "reasoning_text", "text": thinking }]
+        }));
+    }
     let content = m.get("content").and_then(|c| c.as_str()).unwrap_or("");
     let has_calls = m
         .get("tool_calls")
@@ -1942,7 +2057,22 @@ fn req_meta(r: &Req, store: bool) -> Value {
         "metadata": pick(r.metadata, json!({})),
         "user": r.user.as_deref().map(|s| json!(s)).unwrap_or(Value::Null),
         "store": store,
+        "reasoning": pick(r.reasoning, json!({ "effort": null, "summary": null })),
     })
+}
+
+/// `reasoning.effort` from a Responses `reasoning` object.
+///
+/// Borrowed when the value carries no escapes; values pass through verbatim
+/// (`minimal` … `max`) so the upstream decides what it supports.
+fn reasoning_effort<'a>(r: Option<&'a RawValue>) -> Option<Cow<'a, str>> {
+    #[derive(Deserialize)]
+    struct Effort<'a> {
+        #[serde(borrow, default)]
+        effort: Option<Cow<'a, str>>,
+    }
+    let e = serde_json::from_str::<Effort<'a>>(r?.get()).ok()?.effort?;
+    (!e.trim().is_empty()).then_some(e)
 }
 
 /// Slot seed = first user message text of the conversation, so a turn chained
@@ -2078,6 +2208,7 @@ fn raw_json(status: StatusCode, text: &str) -> Response {
 mod tests {
     use super::*;
 
+    /// Serialise a message list with a bare `ChatReq` (bench harness only).
     fn ser(messages: Vec<ChatMsg<'_>>) -> String {
         let req = ChatReq {
             model: Cow::Borrowed("m"),
@@ -2088,6 +2219,7 @@ mod tests {
             top_p: None,
             max_tokens: None,
             parallel_tool_calls: None,
+            reasoning_effort: None,
             user: None,
             tools: None,
             tool_choice: None,
@@ -2101,6 +2233,9 @@ mod tests {
     }
 
     /// Translate a whole request body and return the outgoing chat payload.
+    ///
+    /// Goes through [`chat_req`] — the same mapping `create` uses — so field
+    /// forwarding is pinned by these tests.
     fn chat_of(body: &str) -> Value {
         let r: Req<'_> = serde_json::from_str(body).unwrap();
         let input = r.input.as_ref().unwrap();
@@ -2110,7 +2245,9 @@ mod tests {
         };
         let mut q = VecDeque::new();
         let msgs = build_messages(r.instructions.as_deref(), input.items(), tail, &mut q);
-        serde_json::from_str(&ser(msgs)).unwrap()
+        let model = r.model.clone().unwrap_or(Cow::Borrowed("m"));
+        let chat = chat_req(&r, model, msgs, false);
+        serde_json::to_value(&chat).unwrap()
     }
 
     #[test]
@@ -2210,6 +2347,41 @@ mod tests {
             ]}]}"#,
         );
         assert_eq!(chat["messages"][0]["content"], "line \"one\"\nline two");
+    }
+
+    /// `reasoning.effort` must reach the upstream as `reasoning_effort`,
+    /// otherwise every request silently answers in non-reasoning mode.
+    #[test]
+    fn reasoning_effort_forwarded_as_chat_field() {
+        let chat = chat_of(r#"{"model":"m","reasoning":{"effort":"high"},"input":"hi"}"#);
+        assert_eq!(chat["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn reasoning_absent_stays_absent() {
+        let chat = chat_of(r#"{"model":"m","input":"hi"}"#);
+        assert!(chat.get("reasoning_effort").is_none(), "{chat}");
+    }
+
+    #[test]
+    fn reasoning_echoed_in_response_meta() {
+        let r: Req<'_> =
+            serde_json::from_str(r#"{"model":"m","reasoning":{"effort":"low"},"input":"hi"}"#)
+                .unwrap();
+        let meta = req_meta(&r, true);
+        assert_eq!(meta["reasoning"]["effort"], "low");
+    }
+
+    /// Non-streaming: `reasoning_content` becomes a reasoning output item
+    /// ahead of the message item.
+    #[test]
+    fn non_stream_reasoning_becomes_item() {
+        let msg = serde_json::json!({"content":"answer","reasoning_content":"think"});
+        let (out, text) = output_from_message(Some(&msg));
+        assert_eq!(out[0]["type"], "reasoning");
+        assert_eq!(out[0]["content"][0]["text"], "think");
+        assert_eq!(out[1]["type"], "message");
+        assert_eq!(text, "answer");
     }
 
     #[test]
