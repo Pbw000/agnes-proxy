@@ -1,14 +1,17 @@
 //! Web console authentication: a single administrator account, HS512 session
 //! JWT (via the vendored `llm_auth`), and brute-force lockout.
 
+use crate::ipguard::Verdict;
 use crate::state::{AppState, now_secs};
 use axum::Json;
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use llm_auth::jwt;
 use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
+use std::time::Duration;
 
 pub const SESSION_COOKIE: &str = "agnes_session";
 pub const SESSION_TTL: usize = 8 * 3600;
@@ -87,27 +90,74 @@ pub fn ensure_admin(st: &AppState) -> Result<(), String> {
 pub struct LoginReq {
     pub username: String,
     pub password: String,
+    /// Proof-of-work answer, required once the IP has failed enough times.
+    #[serde(default)]
+    pub challenge: Option<PowAnswer>,
 }
 
-pub async fn login(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<LoginReq>,
-) -> Response {
-    let ip = headers
+#[derive(Deserialize)]
+pub struct PowAnswer {
+    pub id: String,
+    pub nonce: u64,
+}
+
+/// Client address: `X-Forwarded-For` first hop when behind a proxy, otherwise
+/// the socket peer.
+pub fn client_ip(headers: &HeaderMap, addr: SocketAddr) -> String {
+    headers
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.split(',').next())
         .map(|v| v.trim().to_string())
-        .unwrap_or_else(|| "direct".into());
-    let guard = format!("{ip}|{}", req.username);
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| addr.ip().to_string())
+}
 
-    let locked = st.admin.locked_for(&guard);
-    if locked > 0 {
-        return json(
-            StatusCode::TOO_MANY_REQUESTS,
-            &format!("too many failed attempts, retry in {locked}s"),
-        );
+fn banned(retry_after: u64) -> Response {
+    let mut resp = Json(serde_json::json!({
+        "ok": false,
+        "error": "ip banned after repeated failures",
+        "retry_after": retry_after,
+    }))
+    .into_response();
+    *resp.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+    resp
+}
+
+fn challenge_required(st: &AppState, ip: &str, difficulty: u8) -> Response {
+    let ch = st.ipguard.issue_challenge(ip, difficulty);
+    let mut resp = Json(serde_json::json!({
+        "ok": false,
+        "error": "proof-of-work challenge required",
+        "challenge": ch.id,
+        "difficulty": ch.difficulty,
+    }))
+    .into_response();
+    *resp.status_mut() = StatusCode::UNAUTHORIZED;
+    resp
+}
+
+pub async fn login(
+    State(st): State<AppState>,
+    addr: ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<LoginReq>,
+) -> Response {
+    let ip = client_ip(&headers, addr.0);
+
+    // Gate 1: ban / challenge escalation, keyed by IP only.
+    match st.ipguard.check(&ip) {
+        Verdict::Banned { retry_after } => return banned(retry_after),
+        Verdict::Challenge { difficulty } => {
+            let solved = req
+                .challenge
+                .as_ref()
+                .is_some_and(|a| st.ipguard.verify_challenge(&ip, &a.id, a.nonce));
+            if !solved {
+                return challenge_required(&st, &ip, difficulty);
+            }
+        }
+        Verdict::Ok => {}
     }
 
     let user_ok = req.username == *st.admin.username.read();
@@ -117,7 +167,7 @@ pub async fn login(
     let pass_ok = st.crypto.verify_admin(&req.password, &tag);
 
     if user_ok && pass_ok {
-        st.admin.succeed(&guard);
+        st.ipguard.on_success(&ip);
         return match issue_token(&st, &req.username) {
             Ok(token) => {
                 let mut resp = Json(serde_json::json!({
@@ -139,18 +189,45 @@ pub async fn login(
         };
     }
 
-    // Slow the attacker down, then count the failure.
-    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-    let lock = st.admin.fail(&guard);
-    tracing::warn!(ip = %ip, user = %req.username, lock, "admin login failed");
-    if lock > 0 {
-        json(
-            StatusCode::TOO_MANY_REQUESTS,
-            &format!("too many failed attempts, locked for {lock}s"),
-        )
-    } else {
-        json(StatusCode::UNAUTHORIZED, "invalid username or password")
+    // Slow the attacker down, then escalate by IP.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    match st.ipguard.on_fail(&ip) {
+        Verdict::Banned { retry_after } => {
+            tracing::warn!(ip = %ip, "ip banned");
+            banned(retry_after)
+        }
+        Verdict::Challenge { difficulty } => {
+            tracing::warn!(ip = %ip, difficulty, "challenge escalated");
+            challenge_required(&st, &ip, difficulty)
+        }
+        Verdict::Ok => json(StatusCode::UNAUTHORIZED, "invalid username or password"),
     }
+}
+
+/// Cheap per-request gate: banned IPs never reach the proxy or the admin API.
+pub async fn ip_gate(
+    State(st): State<AppState>,
+    addr: ConnectInfo<SocketAddr>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let admin = req.uri().path().starts_with("/admin");
+    let ip = client_ip(req.headers(), addr.0);
+    if let Some(wait) = st.ipguard.is_banned(&ip) {
+        let mut resp = Json(serde_json::json!({
+            "ok": false,
+            "error": if admin { "ip banned" } else { "access denied: ip banned" },
+            "retry_after": wait,
+        }))
+        .into_response();
+        *resp.status_mut() = if admin {
+            StatusCode::TOO_MANY_REQUESTS
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        return resp;
+    }
+    next.run(req).await
 }
 
 pub async fn logout() -> Response {

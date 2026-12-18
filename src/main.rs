@@ -3,12 +3,15 @@
 
 mod admin;
 mod auth_web;
+mod bloom;
 mod config;
 mod crypto;
+mod ipguard;
 mod lb;
 mod proxy;
 mod state;
 mod store;
+mod time_buckets;
 
 use axum::Router;
 use axum::routing::{any, get};
@@ -55,8 +58,8 @@ async fn main() -> Result<(), String> {
         admin: Arc::new(state::AdminAccount {
             username: RwLock::new(String::new()),
             pw_tag: RwLock::new(String::new()),
-            fails: Mutex::new(HashMap::new()),
         }),
+        ipguard: Arc::new(ipguard::IpGuard::new()),
     };
 
     auth_web::ensure_admin(&st)?;
@@ -118,6 +121,11 @@ async fn main() -> Result<(), String> {
         .route("/", get(admin::index))
         .route("/assets/{file}", get(admin::assets))
         .nest("/admin/api", admin_routes)
+        // Banned IPs are rejected before they reach any handler.
+        .layer(axum::middleware::from_fn_with_state(
+            st.clone(),
+            auth_web::ip_gate,
+        ))
         .with_state(st.clone());
 
     let listener = tokio::net::TcpListener::bind(&st.cfg.listen)

@@ -2,6 +2,7 @@
 
 use crate::config::Config;
 use crate::crypto::Crypto;
+use crate::ipguard::IpGuard;
 use crate::store::{LogRow, Store, UserRow};
 use parking_lot::{Mutex, RwLock};
 use sha2::{Digest, Sha256};
@@ -312,42 +313,15 @@ pub struct AppState {
     /// that created the task, so we pin it at creation time.
     pub video_slots: Arc<Mutex<HashMap<String, (String, u64)>>>,
     pub admin: Arc<AdminAccount>,
+    /// Per-IP brute-force guard (Bloom prefilter + exact tables).
+    pub ipguard: Arc<IpGuard>,
 }
 
 /// Single administrator account (no multi-user admin system by design).
+/// Brute-force state lives in [`IpGuard`], keyed by IP only.
 pub struct AdminAccount {
     pub username: RwLock<String>,
     pub pw_tag: RwLock<String>,
-    /// Failed-login bookkeeping, keyed by `ip|username`.
-    pub fails: Mutex<HashMap<String, (u32, u64)>>,
-}
-
-impl AdminAccount {
-    /// Record a failed login; returns the lockout duration applied (0 = none).
-    pub fn fail(&self, key: &str) -> u64 {
-        let mut m = self.fails.lock();
-        let now = now_secs();
-        let e = m.entry(key.to_string()).or_insert((0, 0));
-        e.0 = e.0.saturating_add(1);
-        if e.0 >= 5 {
-            let over = e.0 - 5;
-            let lock = 300u64.saturating_mul(1u64 << over.min(4)).min(3600);
-            e.1 = now + lock;
-            return lock;
-        }
-        0
-    }
-
-    pub fn locked_for(&self, key: &str) -> u64 {
-        let m = self.fails.lock();
-        m.get(key)
-            .map(|(_, until)| until.saturating_sub(now_secs()))
-            .unwrap_or(0)
-    }
-
-    pub fn succeed(&self, key: &str) {
-        self.fails.lock().remove(key);
-    }
 }
 
 impl AppState {

@@ -35,16 +35,64 @@ function enterConsole(user) {
 }
 
 /* ---------------- login ---------------- */
+function leadingZeros(bytes) {
+  let n = 0;
+  for (const b of bytes) {
+    if (b === 0) {
+      n += 8;
+      continue;
+    }
+    n += Math.clz32(b) - 24;
+    break;
+  }
+  return n;
+}
+
+/** Solve sha256(challenge || nonce_le) leading-zero-bits >= difficulty. */
+async function solvePow(id, difficulty) {
+  const base = new TextEncoder().encode(id);
+  const buf = new Uint8Array(base.length + 8);
+  buf.set(base);
+  const dv = new DataView(buf.buffer, base.length, 8);
+  for (let n = 0; ; n++) {
+    dv.setBigUint64(0, BigInt(n), true);
+    const d = new Uint8Array(await crypto.subtle.digest("SHA-256", buf));
+    if (leadingZeros(d) >= difficulty) return n;
+    if ((n & 1023) === 1023) await new Promise((r) => setTimeout(r, 0));
+  }
+}
+
 $("#login-form").onsubmit = async (e) => {
   e.preventDefault();
   $("#l-msg").textContent = "";
+  const username = $("#l-user").value.trim();
+  const password = $("#l-pass").value;
+  let body = { username, password };
   try {
-    const r = await api("/login", {
-      method: "POST",
-      body: JSON.stringify({ username: $("#l-user").value.trim(), password: $("#l-pass").value }),
-    });
-    $("#l-pass").value = "";
-    enterConsole(r.user);
+    for (let round = 0; round < 3; round++) {
+      const r = await fetch("/admin/api/login", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (r.ok) {
+        $("#l-pass").value = "";
+        enterConsole(data.user);
+        return;
+      }
+      if (r.status === 401 && data.challenge) {
+        if (!crypto.subtle) throw new Error("需要 HTTPS 或 localhost 才能计算工作量证明");
+        $("#l-msg").textContent = `失败次数过多，正在计算验证（难度 ${data.difficulty} bits）…`;
+        const nonce = await solvePow(data.challenge, data.difficulty);
+        body = { username, password, challenge: { id: data.challenge, nonce } };
+        continue;
+      }
+      if (r.status === 429) throw new Error(data.retry_after ? `IP 已临时封禁，${data.retry_after}s 后重试` : data.error);
+      throw new Error(data.error || r.status);
+    }
+    throw new Error("验证未通过");
   } catch (err) {
     $("#l-msg").textContent = err.message;
   }

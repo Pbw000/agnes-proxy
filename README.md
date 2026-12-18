@@ -62,8 +62,16 @@ for i in 0..N:  slot[(home+i) % N] 若 available → 选中，probe=i
 - **上游 Key 加密存储**：`slots.key_enc = ChaCha20-Poly1305(seal)`（vendored `llm_auth`），明文只在内存。主密钥来自 `AGNES_PROXY_MASTER_KEY`（64 hex）或首次启动自动生成的 `data/master.key` —— **丢了它，库里的 Key 全部无法解密**。
 - **管理员单账号**：无注册端点。首次启动用 `config.admin_token` 作为初始密码（用户名 `admin`），控制台内改密；密码以 HMAC-SHA256 keyed tag 存库（DB 泄露也无法离线爆破）。
 - **会话**：HS512 JWT（8h），HttpOnly + SameSite=Lax cookie；API 客户端可用 `Authorization: Bearer <jwt>`。`x-admin-token` 保留给脚本。
-- **防爆破**：按 `IP|用户名` 计失败，第 5 次锁定 300s，之后每次失败翻倍（上限 1h），失败响应固定延迟 250ms。
+- **防爆破（按 IP，无 HashMap）**：三层固定内存结构，全部来自 `llm-utils` 的 Bloom 方案：
+  - 失败历史 = `BloomRing<64, 256>`（10s 窗口 × 64 ≈ 11 分钟）。失败次数 = 命中的窗口数；同一窗口内的重复失败合并计 1 次，攻击者无法靠快速连发跳级。
+  - 3 个窗口失败 → 工作量证明（12 bits），4 → 16 bits，5 → 直接封禁。
+  - 封禁 = **2 槽翻转黑名单**（每 15 分钟翻转一次，ban 同时写入两槽 → 实际封禁 15–30 分钟）。固定内存、无过期记账。
+  - challenge 无状态：`id = HMAC(secret, ip_hash‖difficulty‖minute)`，有效期 2 分钟且绑定难度 —— 难度一升，旧答案立即作废。
+  - 被封 IP 在中间件层拦截：代理接口 403，管理端 429。
+  - 全程 `static` 布局（`.bss`），避免 128 KiB 数组在 1 MiB 栈上溢出。
 - **网关 Key 独立 RPM**：固定 60 秒窗口，超限 429 + `Retry-After`，0 = 不限。
+
+端到端验证脚本：`python test_ipguard.py`（失败阶梯 → 12/16 bits PoW → 封禁 → 代理 403 / 管理端 429）。
 
 ## 控制台
 
