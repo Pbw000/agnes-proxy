@@ -8,12 +8,16 @@ Usage: python test_responses.py [base_url] [admin_token] [model]
 """
 
 import json
+import os
 import sys
 import urllib.error
 import urllib.request
 
 BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:18090"
-ADMIN = sys.argv[2] if len(sys.argv) > 2 else "r0m0EnXsEa5mzEGQHcNRWlvDRJIHqH7h"
+ADMIN = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("AGNES_PROXY_ADMIN_TOKEN", "")
+if not ADMIN:
+    raise SystemExit("usage: test_responses.py [base_url] [admin_token] [model]  "
+                     "(or set AGNES_PROXY_ADMIN_TOKEN / pass arg 2)")
 MODEL = sys.argv[3] if len(sys.argv) > 3 else "agnes-3.0-flash"
 
 PASS, FAIL = [], []
