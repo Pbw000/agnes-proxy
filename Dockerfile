@@ -20,6 +20,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY vendor ./vendor
 RUN mkdir -p src web \
     && echo 'fn main() {}' > src/main.rs \
+    && : > src/lib.rs \
     && printf '<!doctype html>\n' > web/index.html \
     && printf '\n' > web/app.js \
     && printf '\n' > web/style.css \
