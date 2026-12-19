@@ -188,6 +188,13 @@ impl Config {
     fn apply_env(&mut self) -> Result<(), ConfigError> {
         if let Ok(v) = std::env::var("AGNES_PROXY_LISTEN") {
             self.listen = v;
+        } else if let Ok(port) = std::env::var("PORT") {
+            // PaaS convention (Render, Heroku, Fly): listen on all interfaces
+            // at the injected port. `AGNES_PROXY_LISTEN` still wins.
+            let port = port.trim();
+            if !port.is_empty() {
+                self.listen = format!("0.0.0.0:{port}");
+            }
         }
         if let Ok(v) = std::env::var("AGNES_PROXY_ADMIN_TOKEN") {
             if !v.is_empty() {

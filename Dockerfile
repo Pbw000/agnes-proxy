@@ -49,8 +49,7 @@ COPY --from=builder /build/target/release/agnes-proxy /usr/local/bin/agnes-proxy
 # Config file is optional: a missing AGNES_PROXY_CONFIG means "defaults + env".
 # Put a real config.toml (with [[slots]]) in /data only for one-shot seeding;
 # upstream keys live encrypted in the DB after the first import.
-ENV AGNES_PROXY_LISTEN=0.0.0.0:8090 \
-    AGNES_PROXY_DB=/data/agnes_proxy.db \
+ENV AGNES_PROXY_DB=/data/agnes_proxy.db \
     AGNES_PROXY_DATA_DIR=/data \
     AGNES_PROXY_CONFIG=/data/config.toml \
     AGNES_PROXY_UPSTREAM=https://api.agnes-ai.cn \

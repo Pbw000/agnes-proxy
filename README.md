@@ -188,6 +188,8 @@ cargo run --release
 AGNES_PROXY_ADMIN_TOKEN=xxx AGNES_PROXY_SLOTS="sk-a,sk-b,sk-c" cargo run --release
 ```
 
+PaaS（Render/Heroku/Fly 等）注入的 `PORT` 会被识别为 `0.0.0.0:$PORT`（`AGNES_PROXY_LISTEN` 优先）。
+
 首次登录控制台：打开 `http://127.0.0.1:8090/`，用户名 `admin`，密码 = `config.admin_token`（或 `AGNES_PROXY_ADMIN_TOKEN` / `AGNES_PROXY_ADMIN_PASSWORD`；首次启动前两者都没有会直接报错退出，已有 admin 密码的库不受影响）。上游 Key 与网关 Key 全部在控制台管理，`config.toml` 里没有任何密钥。
 
 ```bash
