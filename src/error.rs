@@ -132,6 +132,8 @@ pub enum StartupError {
     Blobs(#[from] BlobError),
     #[error("http client setup failed")]
     Client(#[source] reqwest::Error),
+    #[error("no admin password configured: set AGNES_PROXY_ADMIN_TOKEN (or admin_token in the config file) for the first start")]
+    AdminConfig,
     #[error("admin account bootstrap failed")]
     Admin(#[source] StoreError),
     #[error(transparent)]

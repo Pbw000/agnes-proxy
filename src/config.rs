@@ -19,7 +19,9 @@ pub struct SlotSeed {
 pub struct Config {
     pub listen: String,
     /// Initial console password (user `admin`) and the legacy `x-admin-token`
-    /// value for scripts.
+    /// value for scripts. May be omitted from the file and supplied via
+    /// `AGNES_PROXY_ADMIN_TOKEN` / `AGNES_PROXY_ADMIN_PASSWORD`.
+    #[serde(default)]
     pub admin_token: String,
     /// Upstream base URL, without a trailing slash.
     pub upstream: String,
@@ -174,6 +176,10 @@ impl Config {
         }
         if cfg.admin_token == "change-me-please" {
             eprintln!("[config] WARNING: default admin_token in use");
+        } else if cfg.admin_token.is_empty() {
+            eprintln!(
+                "[config] WARNING: no admin_token configured (set AGNES_PROXY_ADMIN_TOKEN or admin_token in the config file)"
+            );
         }
         Ok(cfg)
     }
@@ -184,7 +190,13 @@ impl Config {
             self.listen = v;
         }
         if let Ok(v) = std::env::var("AGNES_PROXY_ADMIN_TOKEN") {
-            self.admin_token = v;
+            if !v.is_empty() {
+                self.admin_token = v;
+            }
+        } else if let Ok(v) = std::env::var("AGNES_PROXY_ADMIN_PASSWORD") {
+            if !v.is_empty() {
+                self.admin_token = v;
+            }
         }
         if let Ok(v) = std::env::var("AGNES_PROXY_UPSTREAM") {
             self.upstream = v;

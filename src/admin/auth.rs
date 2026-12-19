@@ -4,9 +4,10 @@
 use super::super::app::{AdminAccount, AppState};
 use crate::config::Config;
 use crate::crypto::Crypto;
+use crate::error::StartupError;
 use crate::guard::Verdict;
 use crate::http;
-use crate::store::{Store, StoreError};
+use crate::store::Store;
 use crate::time::now_secs;
 use axum::Json;
 use axum::extract::{ConnectInfo, Request, State};
@@ -48,13 +49,16 @@ pub fn ensure_admin(
     crypto: &Crypto,
     cfg: &Config,
     admin: &AdminAccount,
-) -> Result<(), StoreError> {
+) -> Result<(), StartupError> {
     let user = store
         .get_setting("admin_user")?
         .unwrap_or_else(|| "admin".to_string());
     let tag = match store.get_setting("admin_pw_tag")? {
         Some(t) => t,
         None => {
+            if cfg.admin_token.is_empty() {
+                return Err(crate::error::StartupError::AdminConfig);
+            }
             let t = crypto.admin_tag(&cfg.admin_token);
             store.set_setting("admin_pw_tag", &t)?;
             store.set_setting("admin_user", &user)?;

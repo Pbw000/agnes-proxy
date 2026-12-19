@@ -176,7 +176,7 @@ curl http://127.0.0.1:8090/v1/responses -H "Authorization: Bearer sk-agnes-..." 
 ## 运行
 
 ```bash
-cp config.example.toml config.toml   # 只需 admin_token
+cp config.example.toml config.toml   # 只需 admin_token（也可省略它，改用环境变量）
 cargo run --release
 ```
 
@@ -188,7 +188,7 @@ cargo run --release
 AGNES_PROXY_ADMIN_TOKEN=xxx AGNES_PROXY_SLOTS="sk-a,sk-b,sk-c" cargo run --release
 ```
 
-首次登录控制台：打开 `http://127.0.0.1:8090/`，用户名 `admin`，密码 = `config.admin_token`。上游 Key 与网关 Key 全部在控制台管理，`config.toml` 里没有任何密钥。
+首次登录控制台：打开 `http://127.0.0.1:8090/`，用户名 `admin`，密码 = `config.admin_token`（或 `AGNES_PROXY_ADMIN_TOKEN` / `AGNES_PROXY_ADMIN_PASSWORD`；首次启动前两者都没有会直接报错退出，已有 admin 密码的库不受影响）。上游 Key 与网关 Key 全部在控制台管理，`config.toml` 里没有任何密钥。
 
 ```bash
 curl http://127.0.0.1:8090/v1/chat/completions \

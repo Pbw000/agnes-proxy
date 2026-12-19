@@ -7,7 +7,7 @@
 # ---------- build ----------
 FROM rust:1-slim-bookworm AS builder
 
-ARG CARGO_BUILD_JOBS=
+ARG CARGO_BUILD_JOBS=default
 ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} \
     CARGO_NET_RETRY=5 \
     CARGO_TERM_COLOR=never
